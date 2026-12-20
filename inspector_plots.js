@@ -57,7 +57,7 @@ function createPlots(){
   if(s.reading)return s.reading;
   const snapshot=change===savedChange&&centerKey!=='{}'?{}:{centers};
   s.reading=api('measurements',{kind:$('statsSource').value,diameter:diameter(),alignment,
-   start:s.count,...snapshot}).then(batch=>{
+   start:s.count,limit:s.count?131072:16384,...snapshot}).then(batch=>{
     if(s!==partial||!current(s))return;
     if(batch.start!==s.count){
      if(batch.start!==0)throw new Error('Unexpected measurement offset.');
@@ -65,6 +65,7 @@ function createPlots(){
     }
     for(const key of data.radial){
      const values=s.values[key],chunk=batch.metrics[key];
+     galleryWorker.invalidate(key);
      for(let j=0;j<batch.rows.length;j++)values[batch.rows[j]]=chunk[j];
     }
     s.count+=batch.rows.length;s.available=batch.done;s.paused=batch.paused;
@@ -72,31 +73,32 @@ function createPlots(){
    }).finally(()=>{s.reading=null});
   return s.reading;
  }
- function schedule(s){
+ function schedule(s,delay=0){
   clearTimeout(s.timer);
   if(s===partial&&(s.changed||s.count<s.available))
-   s.timer=setTimeout(()=>p.advance(s.available),200);
+   s.timer=setTimeout(()=>p.advance(s.available),delay);
  }
- // Reuse the preparation poll. Catch up in bounded requests if the plot was
- // opened late, and never redraw under a pressed pointer or a live ranking.
+ // Load a small first batch for immediate interaction, then use larger bounded
+ // reads. While catching up, coalesce redraws without sleeping between requests.
  p.advance=async done=>{
   const s=partial;
-  if(!current(s)||s.reading||!data.radial.some(p.uses)||document.hidden)return;
+  if(!current(s)||s.reading||s.updating||!data.radial.some(p.uses)||document.hidden)return;
   s.available=Math.max(done,s.available);
   const held=()=>!ready||busy||switching||rebuilding||pending||gesture||drag||plotPressed||$('dialog').open;
-  if(held()){schedule(s);return}
+  if(held()){schedule(s,200);return}
+  s.updating=true;
   try{
-   if(s.count<done)await readBatch(s);
+   if(s.count<s.available)await readBatch(s);
    if(s!==partial||!current(s)||!data.radial.some(p.uses))return;
-   if(s.changed&&!held()){
-    s.changed=false;finish(s);
-    if(p.range)updateRows(true,true);
-    else{collect(rows,true);p.sync()}
+   if(s.changed&&!held()&&(s.count===s.available||performance.now()-(s.painted??0)>=350)){
+    if(await updateRows(true,{incremental:true,current:()=>s===partial&&current(s)&&!held()})){
+     s.changed=false;s.painted=performance.now();finish(s);
+    }
    }
-   schedule(s);
+   schedule(s,held()?200:0);
   }catch(e){
    if(s===partial&&current(s))$('plotStats').textContent='Measurement update failed · Retrying…';
-  }
+  }finally{s.updating=false}
  };
  p.prepare=async stamp=>{
   if(partial&&(!current(partial)||radialKey===statsKey()))p.discardMeasurements();
@@ -117,64 +119,28 @@ function createPlots(){
   }
   s.changed=false;finish(s);schedule(s);
  };
- function domain(min,max,pad){
-  const delta=min===max?(Math.abs(min)*.03||.5):(max-min)*pad;
-  return {lo:min-delta,hi:max+delta,min,max};
- }
- function histogram(min,max,integers,count){
-  const request=+$('plotBins').value;
-  // Place low-cardinality integer values at the centers of their bars.
-  const discrete=integers&&max-min+1<=(request||48)&&Math.max(Math.abs(min),Math.abs(max))<2**52;
-  const bins=min===max?1:discrete?max-min+1:request||clamp(Math.ceil(Math.sqrt(count)),10,48);
-  const axis=discrete?{lo:min-.5,hi:max+.5,min,max}:domain(min,max,0);
-  const edges=Array.from({length:bins+1},(_,j)=>j===bins?axis.hi:valueAt(axis,j/bins));
-  const counts=new Uint32Array(bins);
-  for(let j=0;j<count;j++){
-   const v=sample.x[j];
-   let b=clamp(Math.floor((v-axis.lo)/(axis.hi-axis.lo)*bins),0,bins-1);
-   // Use the exact same floating-point comparisons at each edge as the brush.
-   if(b>0&&v<edges[b])b--;
-   if(b<bins-1&&v>=edges[b+1])b++;
-   counts[b]++;
-  }
-  return {...axis,bins,edges,counts,discrete};
- }
- function collect(ids,incremental=false){
-  const [kx,ky]=axes(),both=p.xy;
-  const x=new Float64Array(ids.length),y=both?new Float64Array(ids.length):null,id=new Int32Array(ids.length);
-  let size=0,waiting=0,xmin=Infinity,xmax=-Infinity,ymin=Infinity,ymax=-Infinity,integer=true;
-  const growing=partial&&(data.radial.includes(kx)||data.radial.includes(ky));
-  let mx=0,my=0,xx=0,yy=0,xy=0,identical=true;
-  for(const i of ids){
-   const a=numeric(kx,i),b=both?numeric(ky,i):0;
-   if(growing&&(a===undefined||b===undefined)){waiting++;continue}
-   if(!Number.isFinite(a)||!Number.isFinite(b))continue;
-   id[size]=i;x[size]=a;
-   xmin=Math.min(xmin,a);xmax=Math.max(xmax,a);integer=integer&&Number.isInteger(a);
-   if(both){
-    if(a!==b)identical=false;
-    y[size]=b;ymin=Math.min(ymin,b);ymax=Math.max(ymax,b);
-    // One-pass covariance on finite pairs in the unbrushed population.
-    const dx=a-mx,dy=b-my;
-    mx+=dx/(size+1);my+=dy/(size+1);
-    xx+=dx*(a-mx);yy+=dy*(b-my);xy+=dx*(b-my);
-   }
-   size++;
-  }
-  const r=xx>0&&yy>0?clamp(xy/Math.sqrt(xx)/Math.sqrt(yy),-1,1):NaN;
-  sample={x,y,id,size,kx,ky,waiting};
-  p.x=!size?null:both?domain(xmin,xmax,.03):histogram(xmin,xmax,integer,size);
+ p.column=key=>partial?.values[key];
+ p.request=()=>{
+  const [kx,ky]=axes();
+  if(!visible()||!isReady(kx)||ky&&!isReady(ky))return null;
+  return {kx,ky,bins:+$('plotBins').value,growing:!!partial&&(data.radial.includes(kx)||data.radial.includes(ky)),
+   width:Math.max(64,chart.clientWidth-64),height:Math.max(32,chart.clientHeight-32)};
+ };
+ p.present=(result,incremental=false)=>{
+  if(!result||!visible())return;
+  sample=result;
+  const {size,waiting,total,kx,ky,r,identical}=sample,both=!!ky;
+  p.x=sample.axisX??null;p.y=sample.axisY??null;
   // Live updates retain the numeric anchor even if the axis grows. A manual
   // change to the binning starts a fresh selection.
   const anchor=p.range?.anchor;
   if(!incremental&&anchor&&(!p.x||anchor.bins!==p.x.bins||anchor.lo!==p.x.lo||anchor.hi!==p.x.hi))
    delete p.range.anchor;
-  p.y=both&&size?domain(ymin,ymax,.03):null;
   const stats=[num(size)+(both?' pairs':' plotted')];
   if(waiting)stats.push(num(waiting)+' pending');
   if(data.radial.includes(kx)||data.radial.includes(ky))
    stats.push(visibleType($('statsSource').value)+' · '+diameter()+' Å');
-  if(size+waiting<ids.length)stats.push(num(ids.length-size-waiting)+' missing');
+  if(size+waiting<total)stats.push(num(total-size-waiting)+' missing');
   if(both){
    stats.push('Pearson r '+(Number.isFinite(r)?(Math.abs(r)<.0005?0:r).toFixed(3):'—'));
    if(size>0&&identical)stats.push('Identical values');
@@ -183,16 +149,6 @@ function createPlots(){
   $('plotStats').textContent=stats.join('  ·  ');
   pending=false;gesture=null;if(!incremental)hover=null;tip.hidden=true;
   draw();
- }
- function matches(r,x,y){
-  return Number.isFinite(x)&&x>=r.x0&&(r.open?x<r.x1:x<=r.x1)&&
-         (!r.ky||Number.isFinite(y)&&y>=r.y0&&y<=r.y1);
- }
- p.filter=(ids,incremental)=>{
-  if(visible()&&axes().every(isReady))collect(ids,incremental);
-  const r=p.range;
-  if(!r)return ids;
-  return ids.filter(i=>matches(r,numeric(r.kx,i),r.ky?numeric(r.ky,i):0));
  };
  function interval(lo,hi,open=false){
   if(lo===-Infinity&&hi===Infinity)return 'any finite value';
@@ -278,17 +234,9 @@ function createPlots(){
   controls();paintOverlay();
  }
  function scatter(c){
-  // All pairs contribute. Accumulate overlaps at screen resolution so dense
-  // clouds retain visible structure without drawing a DOM element per point.
-  const cell=sample.size>15000?2:3;
+  const {w,h,counts:grid,peak}=sample.grid;
   const {left,top,right,bottom}=p.frame;
-  const w=Math.ceil((right-left)/cell),h=Math.ceil((bottom-top)/cell);
-  const grid=new Uint32Array(w*h);
-  let peak=0;
-  for(let j=0;j<sample.size;j++){
-   const col=Math.floor((mapX(sample.x[j])-left)/cell),row=Math.floor((mapY(sample.y[j])-top)/cell);
-   peak=Math.max(peak,++grid[row*w+col]);
-  }
+  const dx=(right-left)/w,dy=(bottom-top)/h;
   const palette=[];
   for(let j=0;j<64;j++){
    const t=j/63;
@@ -299,7 +247,9 @@ function createPlots(){
   for(let j=0;j<grid.length;j++){
    if(!grid[j])continue;
    c.fillStyle=palette[peak===1?36:Math.round(63*Math.log(grid[j])/Math.log(peak))];
-   c.fillRect(left+(j%w)*cell,top+Math.floor(j/w)*cell,cell,cell);
+   const col=j%w,row=Math.floor(j/w);
+   const x=Math.round(left+col*dx),y=Math.round(top+row*dy);
+   c.fillRect(x,y,Math.round(left+(col+1)*dx)-x,Math.round(top+(row+1)*dy)-y);
   }
  }
  function controls(){
@@ -307,7 +257,7 @@ function createPlots(){
   $('plots').setAttribute('aria-expanded',String(visible()));
   $('dropBrush').hidden=!p.range||visible();
   const unavailable=pending||!sample?.size;
-  $('plotSelect').disabled=unavailable||edited||!p.range||!rows.length;
+  $('plotSelect').disabled=unavailable||rebuilding||edited||!p.range||!rows.length;
   $('plotSelect').title=sample?.waiting?'Select current matches. Later matches stay unselected.':'Select all matching particles';
   $('plotApply').disabled=unavailable;
   $('plotClear').disabled=!p.range&&!edited;
@@ -345,18 +295,31 @@ function createPlots(){
   c.strokeStyle=theme.cyan;c.lineWidth=1.5;
   c.strokeRect(x0,y0,x1-x0,y1-y0);
  }
- function nearest(point){
-  const {left,right,top,bottom}=p.frame;
-  const sx=(right-left)/(p.x.hi-p.x.lo),sy=(top-bottom)/(p.y.hi-p.y.lo);
-  let best=-1,limit=9*9;
-  for(let j=0;j<sample.size;j++){
-   const dx=(sample.x[j]-p.x.lo)*sx+left-point.x;
-   if(dx*dx>=limit)continue;
-   const dy=(sample.y[j]-p.y.lo)*sy+bottom-point.y;
-   const distance=dx*dx+dy*dy;
-   if(distance<limit&&rankAt[sample.id[j]]>=0){best=sample.id[j];limit=distance}
+ // Inspect neighboring buckets for hover. Count the interiors directly when
+ // brushing but test boundary points against the original unrounded values.
+ function scatterQuery(point,r){
+  const {left,right,top,bottom}=p.frame,{w,h,counts,heads,next,id}=sample.grid;
+  const col=x=>Math.floor((x-left)/(right-left)*w),row=y=>Math.floor((y-top)/(bottom-top)*h);
+  const x0=col(r?mapX(r.x0):point.x-9),x1=col(r?mapX(r.x1):point.x+9);
+  const y0=row(r?mapY(r.y1):point.y-9),y1=row(r?mapY(r.y0):point.y+9);
+  let count=0,best=-1,limit=9*9;
+  for(let y=Math.max(0,y0-1);y<=Math.min(h-1,y1+1);y++){
+   for(let x=Math.max(0,x0-1);x<=Math.min(w-1,x1+1);x++){
+    const k=y*w+x;
+    if(!counts[k])continue;
+    if(r&&x>x0&&x<x1&&y>y0&&y<y1){count+=counts[k];continue}
+    for(let j=heads[k];j>=0;j=next[j]){
+     const i=id[j],a=numeric(sample.kx,i),b=numeric(sample.ky,i);
+     if(r){
+      if(a>=r.x0&&a<=r.x1&&b>=r.y0&&b<=r.y1)count++;
+     }else if(rankAt[i]>=0){
+      const dx=mapX(a)-point.x,dy=mapY(b)-point.y,d=dx*dx+dy*dy;
+      if(d<limit||d===limit&&j<best){limit=d;best=j}
+     }
+    }
+   }
   }
-  return best;
+  return r?count:best<0?-1:id[best];
  }
  const values=i=>'#'+(i+1)+'  ·  X '+axisLabel(p.x,numeric(sample.kx,i))+(p.xy?'  ·  Y '+axisLabel(p.y,numeric(sample.ky,i)):'');
  function ring(c,i,color){
@@ -382,13 +345,13 @@ function createPlots(){
    }
   }
   if(gesture){
-   let count=0;
-   for(let j=0;j<sample.size;j++)if(matches(r,sample.x[j],sample.y?.[j]))count++;
+   let count=p.xy?scatterQuery(null,r):0;
+   if(!p.xy)for(let j=r.first;j<=r.last;j++)count+=p.x.counts[j];
    $('plotHint').textContent=num(count)+' in range';
    tip.textContent=interval(r.x0,r.x1,r.open)+(r.ky?'  ×  '+interval(r.y0,r.y1):'')+'  ·  '+num(count);
   }else if(hover){
    if(p.xy){
-    const i=nearest(hover);
+    const i=scatterQuery(hover);
     if(i<0)return;
     ring(c,i,'#fff');tip.textContent=values(i);
    }else{
@@ -405,6 +368,7 @@ function createPlots(){
  function queueOverlay(){
   if(!drawPending)drawPending=requestAnimationFrame(()=>{drawPending=0;paintOverlay()});
  }
+ p.setPending=controls;
  p.sync=()=>{controls();if(visible())paintOverlay()};
  function point(e,inside){
   const rect=chart.getBoundingClientRect(),{top,bottom,left,right}=p.frame;
@@ -439,7 +403,7 @@ function createPlots(){
   const {start,end}=gesture,r=dragRange();
   gesture=null;
   if(p.xy&&Math.hypot(end.x-start.x,end.y-start.y)<4){
-   const i=nearest(end);
+   const i=scatterQuery(end);
    if(i>=0)choose(i);else p.sync();
    return;
   }

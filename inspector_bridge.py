@@ -711,13 +711,14 @@ def open_connected(project, particles, micrographs, diameter, denoised=None, ali
         except (KeyError, IndexError, TypeError, OverflowError) as exc:
             raise ValueError(f"Invalid particle overlay. Check the job and source slots ({exc}).") from exc
 
-    def read(field_idx, kind):
+    def read(field_idx, kind, *, accelerator=None):
         if (not isinstance(field_idx, (int, np.integer)) or not 0 <= field_idx < len(planes)
                 or kind not in views):
             raise ValueError("Unknown micrograph or image source.")
         raw, clean, factor = planes[field_idx]
         return cs.load_plane(files, clean if kind == "denoised" else raw, raw,
-                             factor, override, kind == "denoised")
+                             factor, override, kind == "denoised",
+                             **({'accelerator': accelerator} if accelerator is not None else {}))
 
     def preview(groups):
         return {name: len(rows) for name, rows in _groups(groups, n).items()}
@@ -741,5 +742,5 @@ def open_connected(project, particles, micrographs, diameter, denoised=None, ali
                 class2d=assigned, class_origins=origins,
                 read_class=cs.ClassStack(files, override) if assigned else None,
                 overlay_arrays=lambda value: overlay(value, arrays=True),
-                endpoints=snap.endpoints, read=read, preview=preview,
+                endpoints=snap.endpoints, read=read, read_accelerated=read, preview=preview,
                 publish=None if read_only else publish)

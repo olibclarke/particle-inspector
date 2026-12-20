@@ -133,6 +133,11 @@ class WireHandlerTests(unittest.TestCase):
         self.assertFalse(list(self.app.directory.glob('features-*')))
         _, metrics = self.app.features.get('raw', 72.)
         expected = [1, 2, 5, 0, 3, 4]
+        for limit in (2, 131072):
+            self.assertEqual(self.server.request('/measurements', dict(body, limit=limit))['rows'],
+                             expected[:limit])
+        for limit in (False, -2, 0, 1.5, 131073):
+            self.server.request('/measurements', dict(body, limit=limit), status=400)
         for start in (0, 3, 6):
             body['start'] = start
             rows = expected[start:]

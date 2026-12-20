@@ -24,7 +24,8 @@ _BATCH = 128
 _FIRST_BATCH = 8
 _FIELDS_PER_BATCH = 4
 _EDIT_LIMIT = 16384  # 16 MiB of vectors, plus keys and metrics.
-_MEASUREMENT_LIMIT = 16384  # At most 576 KiB of row indices and measurements per response.
+_MEASUREMENT_LIMIT = 16384
+_MAX_MEASUREMENTS = 131072  # Up to 4.5 MiB of binary rows and metrics to catch up.
 _ROW = np.dtype([('vector', DESCRIPTOR_DTYPE, DESCRIPTOR_SHAPE),
                  ('metrics', np.float32, (len(METRICS),))])
 
@@ -132,7 +133,7 @@ class Features:
         _, count = self._snapshot(self._target(kind, float(diameter)), 0)
         return count
 
-    def measurements(self, kind, diameter, start, *, done=0, centers=None):
+    def measurements(self, kind, diameter, start, *, done=0, centers=None, limit=None):
         """Read the next bounded slice in stable field order. Return source row IDs.
 
         done is local preparation progress for this bank. A reader in a separate
@@ -141,10 +142,14 @@ class Features:
         diameter = self._diameter(kind, diameter)
         if any(type(value) is not int or not 0 <= value <= len(self._order) for value in (start, done)):
             raise ValueError('Invalid measurement offset.')
+        if limit is None:
+            limit = _MEASUREMENT_LIMIT
+        if type(limit) is not int or not 1 <= limit <= _MAX_MEASUREMENTS:
+            raise ValueError('Invalid measurement batch size.')
         data, available = self._snapshot(self._target(kind, diameter), done)
         if start > available:
             start = 0
-        rows = self._order[start:min(available, start + _MEASUREMENT_LIMIT)]
+        rows = self._order[start:min(available, start + limit)]
         # Advanced indexing copies only metrics, keeping edits private and
         # allowing the writer to finish or rename its map during serialization.
         values = data['metrics'][rows] if len(rows) else np.empty((0, len(METRICS)), np.float32)

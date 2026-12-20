@@ -254,14 +254,14 @@ class ClassStack:
                 raise
 
 
-def load_plane(project, info, native, factor, override, denoised=False):
+def load_plane(project, info, native, factor, override, denoised=False, *, accelerator=None):
     with contextlib.ExitStack() as stack:
         with _source_lock:
             path = stack.enter_context(local_file(project, info["file"], override))
-        return _read_plane(path, info, native, factor, denoised)
+        return _read_plane(path, info, native, factor, denoised, accelerator=accelerator)
 
 
-def _read_plane(path, info, native, factor, denoised):
+def _read_plane(path, info, native, factor, denoised, *, accelerator=None):
     import mrcfile
     h, w = native["native_shape"]
     bh, bw = h//factor, w//factor
@@ -285,7 +285,9 @@ def _read_plane(path, info, native, factor, denoised):
             result = np.asarray(Image.fromarray(np.asarray(plane, dtype=np.float32)).resize(
                 (bw,bh), Image.Resampling.LANCZOS, box=box))
         else:
-            result = _bin_raw(plane, factor)
+            result = accelerator.bin_raw(plane, factor) if accelerator is not None else None
+            if result is None:
+                result = _bin_raw(plane, factor)
     if not np.isfinite(result).all() or result.std() == 0:
         raise ValueError("Invalid or constant image")
     return result

@@ -111,6 +111,8 @@ During a longer search, the gallery updates with up to 120 top hits so far, excl
 
 **Display** keeps separate contrast and Gaussian low-pass settings for **Original** and **Denoised** while the tab is open. Switch sources or hold Space in the gallery to compare. **Tile** and **Crop** stay linked. **Reset** restores the shared sizes and the active source’s contrast and low-pass. Display changes leave similarity scores and measurements unchanged.
 
+During a slider drag, **Preview** indicates an approximate WebGL 2 rendering of the images already in the browser. A sharper setting may need fresh pixels. **On release** means the browser will wait for the server. After you release or pause, Inspector replaces the preview with images calculated from the source. Wait for **Updating…** to clear before comparing fine details.
+
 ## Measurements
 
 Open **Plots** while statistics are running and choose an image measurement such as **Background SD**. The plot fills in as batches arrive. Try **Peak contrast (σ)** on the second axis to see how the two measurements vary together. The count distinguishes particles still pending from measured particles with missing values. Early results come from the first micrographs processed and may differ from the full dataset.
@@ -191,5 +193,28 @@ Run Python close to the micrographs. Reading full-size originals can take severa
 **Gallery.** Each request carries up to 16 thumbnails. Visible crops take priority. After scrolling settles, Inspector fetches up to two more rows in the direction of travel. Each tab keeps recent thumbnails (up to 96 MiB or 8,192 PNGs) and micrographs (up to 192 MiB or 96 decoded images). Reloading clears these caches. The server caches raw planes, filtered views and PNGs with a combined limit of 576 MiB, or 832 MiB for limited or read-only CryoSPARC reviews. It reserves a separate cache of up to 64 MiB for class averages. These limits apply to cached image data only.
 
 **Transfers.** Large numeric columns, coordinates and similarity scores travel in binary. The browser sends edits by source row, so sorting and filtering do not change their meaning. A contiguous selection can use a single range. For scattered edits the browser can send a bitmap and a decision byte per changed particle. The server still writes a complete review atomically after each save. Session JSON and CSV exports retain their usual formats.
+
+**Large reviews.** At 100,000 particles, the browser starts using a Web Worker for plots, filtering and sorting. The current gallery remains interactive while the next result is calculated. Large selections use a compact mask keyed by source row. If workers are unavailable, the same calculations run on the main browser thread.
+
+### Optional NVIDIA acceleration
+
+Search runs on the CPU by default. On Linux, use a GPU designated for interactive work. This option does **not** reserve a scheduler slot. Check which GPU you can use with your administrator before enabling it on a shared server.
+
+Use a Python environment with a driver-compatible CuPy installation and CUDA compiler (NVRTC or `nvcc`). Find the physical PCI bus ID with `nvidia-smi --query-gpu=pci.bus_id,name --format=csv`. Substitute the designated ID in this example. These flags work with the chooser and direct launches.
+
+```sh
+python particle_inspector.py --cuda-device 0000:01:00.0 --cuda-prep
+```
+
+- **`--cuda-device`** enables batched rotational NCC on cached descriptors. Under 16,384 particles the CPU handles the search. Up to 262,143 particles the CPU also handles a first search while the helper starts. Both paths evaluate 64 rotations. Rounding can change the order of nearly tied hits.
+- **`--cuda-prep`** also offloads eligible crop filtering and resampling, plus binning of compatible half-precision CryoSPARC originals. The CPU still computes the descriptors and measurements. Benefits depend on image size, storage speed and file caching.
+- Only one Inspector helper per GPU can run at a time on the host. It processes one batch at a time, with up to 8,192 candidates and 65,536 candidate–example pairs, or 16 MiB of image input. Its CuPy allocation pool is capped at 128 MiB. The CUDA context consumes additional memory. The helper exits after 10 idle seconds.
+- The helper checks the device UUID, available memory, temperature and utilization. It needs at least 4 GiB and 25% free, a temperature below 78 °C and utilization below 25% at each telemetry check. Missing telemetry, contention, an incompatible device mask or a failed batch sends work back to the CPU. If `CUDA_VISIBLE_DEVICES` is set, it must contain just the designated GPU's full UUID.
+
+Open `health` relative to the review URL to check the `cuda` counters for scored particles, prepared crops and binned fields. An idle helper shows `active: false`. Browser previews and workers work independently of server acceleration.
+
+### Tests
+
+To exercise the designated device from a source checkout, run `python test_cuda_prep.py --cuda-device 0000:01:00.0` with its actual bus ID. This compares small generated images, descriptors, measurements and scores with the CPU results. The hardware check reports a failure if the helper falls back to CPU.
 
 Run `python -m unittest discover` from the source directory. Node.js enables the JavaScript scoring and binary format checks. For browser checks, install Google Chrome and `python -m pip install playwright`, then run the `check_*.py` scripts from the public source. They use generated fixtures without a CryoSPARC account. `python build_release.py` writes `dist/Particle_Inspector.zip`.

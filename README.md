@@ -15,7 +15,7 @@ Select a particle and press **P** to mark it as an example. Mark unwanted lookal
 
 ## Compare images
 
-Hold **Space** in the gallery to switch between original and denoised images. In **Display**, adjust contrast and Gaussian low-pass separately for each source. Tile size and crop width stay linked, so you can compare the same region at the same scale.
+Hold **Space** in the gallery to switch between original and denoised images. In **Display**, adjust contrast and Gaussian low-pass separately for each source. A local preview follows the sliders when available. Release to load the final images. Tile size and crop width stay linked.
 
 For CryoSPARC particles with a linked [2D classification](GUIDE.md#assigned-2d-class), select a particle to see its assigned class average rotated into the particle frame. Click the average to enlarge both images. Use **Centers** to check alignment shifts or **Overlays** to compare picking methods.
 
@@ -82,6 +82,7 @@ If the file contains `_rlnClassNumber`, open **Classes** to filter and color par
 - **A** accepts, **X** rejects and **U** returns a particle to undecided. Decisions autosave on the machine running Python.
 - Recenter a pick by clicking the enlarged crop or dragging its marker. **Recentering affects review and scoring only.** STAR and CryoSPARC subsets keep the source coordinates. The decisions CSV includes center shifts.
 - On large datasets, [run Python close to the micrographs](GUIDE.md#remote-access). Similarity uses denoised images when available. Statistics use originals by default. Change either independently in **Find similar**. Display settings leave both calculations unchanged.
+- The browser moves large plots, filtering and sorting to a background worker automatically. [Optional NVIDIA acceleration](GUIDE.md#optional-nvidia-acceleration) can speed up repeated searches on a Linux server with a designated GPU.
 
 ### Export to CryoSPARC
 

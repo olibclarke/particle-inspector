@@ -56,9 +56,12 @@
     <label>Tile <input type="range" id="size" min="76" max="228" step="4" value="128"></label>
     <label>Crop <input type="range" id="scale" min="0.8" max="3" step=".1" value="1.5"> <output id="width"></output></label>
     <div id="imageAdjustments" role="group" aria-labelledby="displayKind">
-      <strong id="displayKind"></strong>
+      <div class="displayNote"><strong id="displayKind"></strong><span id="displayStatus" role="status" data-state="idle" title="Preview uses available image detail. Sharper views may need to wait for the server to filter and normalize the full micrograph."></span></div>
       <label>Contrast <input type="range" id="contrast" min=".4" max="2.5" step=".1" value="1"> <output id="contrastValue" for="contrast"></output></label>
-      <label>Low-pass <select id="lp"></select></label>
+      <div class="lowpassControls">
+        <label>Low-pass <input id="lowpass" type="range" step="1" aria-label="Low-pass in angstroms" title="Gaussian low-pass in Å. Slide fully left to switch off."></label>
+        <select id="lp" aria-label="Low-pass presets"></select>
+      </div>
     </div>
     <label id="classOption" hidden><input type="checkbox" id="showClass2d" checked> 2D class</label>
     <button id="resetview" title="Reset the current image's contrast and low-pass, shared tile and crop sizes, and class display">Reset</button>

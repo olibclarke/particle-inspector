@@ -42,7 +42,7 @@ let zoom=1, offset=[0,0], markers=true, drag=null, fieldState=null, frame=0;
 let tiles=new Map(), columns=1, side=128, pitch=156, gap=7;
 let metricData={}, radialKey='', radialLoad=null;
 const scroll=$('scroll'),canvas=$('field'),ctx=canvas.getContext('2d');
-const plots=createPlots();
+const plots=createPlots(),galleryWorker=createGalleryWorker(n);
 let alignment=data.alignment, switching=false, ready=false;
 const overlays=createOverlays();
 const modeNames={stored:'Raw coordinates','2D':'2D shifts','3D':'3D shifts'};
@@ -280,7 +280,10 @@ function queueSave(){
   if(answer.geometry){
    const {rows:ids,columns}=answer.geometry;
    for(const [key,values] of Object.entries(columns)){
-    if(meta[key])ids.forEach((i,j)=>meta[key][i]=values[j]);
+    if(meta[key]){
+     ids.forEach((i,j)=>meta[key][i]=values[j]);
+     galleryWorker.invalidate(key);
+    }
    }
    if(!busy&&(sortKey in columns||filter?.key in columns||Object.keys(columns).some(plots.uses)))await rebuild(true);
    else inspect();
@@ -487,23 +490,24 @@ async function watchPreparation(){
  const active=matches&&['queued','preparing'].includes(next.state);
  prepTimer=setTimeout(watchPreparation,active&&!document.hidden?1100:8000);
 }
-function keepSelection(){if(live)live.touched=true}
-// Defer plot updates and rank changes until the click has landed.
-let plotPressed=false;
+let selectionVersion=0;
+function keepSelection(){selectionVersion++;if(live)live.touched=true}
+// A worker or live ranking can finish between pointerdown and click. Hold
+// the visible buttons in place until the browser has delivered the click.
+let plotPressed=null;
 for(const target of [scroll,canvas,$('magnify'),$('class2d'),$('plotCanvas')])target.addEventListener('pointerdown',e=>{
- if(e.isPrimary&&e.button===0)plotPressed=true;
- if(live&&!live.pressed&&e.isPrimary&&e.button===0&&e.target.closest('.tile,#field,#magnify,#class2d,#plotCanvas'))
-  live.pressed=new Promise(resolve=>live.release=resolve);
+ if(!e.isPrimary||e.button!==0||plotPressed&&!plotPressed.ending)return;
+ const press=plotPressed={id:e.pointerId};
+ press.done=new Promise(resolve=>press.release=resolve);
 });
-for(const event of ['pointerup','pointercancel','blur'])window.addEventListener(event,()=>{
- plotPressed=false;
- const search=live;
- if(!search?.pressed)return;
- const release=search.release;
- setTimeout(()=>{if(search.release===release)search.pressed=null;release()},0);
+for(const event of ['pointerup','pointercancel','blur'])window.addEventListener(event,e=>{
+ const press=plotPressed;
+ if(!press||press.ending||event!=='blur'&&press.id!==e.pointerId)return;
+ press.ending=true;
+ setTimeout(()=>{if(plotPressed===press)plotPressed=null;press.release()},0);
 });
 function updateHits(){
- if(!live?.pending||live.held||live.pressed||document.hidden)return;
+ if(!live?.pending||live.held||plotPressed||document.hidden)return;
  const {best,bestScores}=live.pending;
  live.pending=null;
  const previous=live.scores;
@@ -582,7 +586,7 @@ async function analyze(doRank){
       (data.radial.includes(filter?.key)||data.radial.some(plots.uses)));
    const snapshot=data.deltas&&change===savedChange?{useSavedCenters:true}:{centers};
    out=await api('analysis',{...s,run,...snapshot,includeMetrics:needMetrics});
-   if(live?.pressed)await live.pressed;
+   while(live&&plotPressed)await plotPressed.done;
   }
   if(key!==(doRank?bankKey():statsKey()))throw new Error('Analysis settings changed. Please retry.');
   if(!doRank&&!out.metrics)throw new Error('The requested image measurements were unavailable.');
@@ -623,30 +627,43 @@ function val(key,i){
  if(key===scoreKey&&live?.scores)return live.scores.get(i);
  return key===orderKey?i+1:(meta[key]||metricData[key])?.[i];
 }
-function matching(ids,incremental=false){
- const skip=filter?.hide?new Set(positive.concat(negative)):null;
- const result=[];
- for(let j=0;j<(ids?ids.length:n);j++){
-  const i=ids?ids[j]:j,l=labels[i];
-  if(relion?.filtered&&!classShown(i))continue;
-  if((tab==='yes'&&l<=0)||(tab==='no'&&l!==-1)||(tab==='maybe'&&l!==0))continue;
-  if(filter?.cls&&l!==filter.cls||skip?.has(i))continue;
-  if(filter?.key){const v=val(filter.key,i);if(v==null||v<(filter.low??-Infinity)||v>(filter.high??Infinity))continue}
-  result.push(i);
+let galleryMask=null;
+function queryRows(ids,plotOnly=false){
+ const plot=plots.request(),range=plots.range,shown=relion?.filtered?relion.shown:null;
+ const columns=new Map();
+ for(const key of [filter?.key,ids||plotOnly?null:sortKey,shown?classKey:null,
+                   plot?.kx,plot?.ky,range?.kx,range?.ky]){
+  if(!key||key===orderKey||columns.has(key))continue;
+  const col=ids&&key===scoreKey?Object.fromEntries(live.scores):
+   plots.column(key)??meta[key]??metricData[key];
+  if(col)columns.set(key,col);
  }
- return plots.filter(result,incremental);
+ return galleryWorker.run({n,ids,plotOnly,plot,range,columns,tab,filter,orderKey,sortKey,direction,
+  labels:tab!=='all'||filter?.cls?labels:null,classKey,shown,
+  skip:filter?.hide?new Set(positive.concat(negative)):null});
+}
+function selection(a,b){
+ if(b-a<10000)return new Set(rows.slice(a,b));
+ const all=a===0&&b===rows.length;
+ return new GallerySelection(all?rows:rows.slice(a,b),all?galleryMask:null,n);
+}
+function retainSelection(){
+ if(galleryMask&&chosen instanceof GallerySelection)return chosen.retain(galleryMask);
+ for(const i of chosen)if(rankAt[i]<0)chosen.delete(i);
 }
 function showHits(keep,automatic=true){
  const first=!live.shown;
  live.shown=true;
  // Only the first transition invalidates the full dataset's rank lookup.
  if(first)rankAt.fill(-1);else for(const i of rows)rankAt[i]=-1;
- rows=matching(live.ids);
+ const result=queryRows(live.ids);
+ rows=result.rows;galleryMask=null;
+ plots.present(result.sample);
  rows.forEach((i,j)=>rankAt[i]=j);
  if(!keep||!live.touched||(!automatic&&rankAt[focus]<0)){
   focus=anchor=rows[0]??focus;
   chosen=new Set(rows.slice(0,1));
- }else if(!automatic)chosen=new Set([...chosen].filter(i=>rankAt[i]>=0));
+ }else if(!automatic)retainSelection();
  if(first||!keep)scroll.scrollTop=0;
  if(first||!automatic){$('lo').value=1;live.rangeEdited=false}
  if(!live.rangeEdited)$('hi').value=Math.min(50,rows.length);
@@ -655,26 +672,34 @@ function showHits(keep,automatic=true){
 }
 let rebuilding=false;
 async function rebuild(keep=false){
- const stamp=++version;
- rebuilding=true;
+ const stamp=++version,selectionAtStart=selectionVersion;
+ rebuilding=true;plots.setPending();
+ $('selectall').disabled=$('selectrange').disabled=true;
  try{
   await getMetric(sortKey);await getMetric(filter?.key);
   if(stamp===version)await plots.prepare(stamp);
   if(stamp!==version)return;
   if(live?.scores)return showHits(keep,false);
-  updateRows(keep);
- }finally{if(stamp===version)rebuilding=false}
+  await updateRows(keep,{selectionAtStart});
+ }finally{
+  if(stamp===version){
+   rebuilding=false;plots.setPending();
+   $('selectall').disabled=$('selectrange').disabled=false;
+  }
+ }
 }
-function updateRows(keep,incremental=false){
+async function updateRows(keep,{incremental=false,current=()=>true,selectionAtStart}){
+ const stamp=version,plotOnly=incremental&&!plots.range;
+ const result=await queryRows(null,plotOnly);
+ while(!incremental&&plotPressed&&stamp===version)await plotPressed.done;
+ // A live ranking can replace an in-flight gallery rebuild without changing
+ // the filter, as can a later progressive plot refresh.
+ if(!result||stamp!==version||live?.scores||!current())return false;
+ if(plotOnly){plots.present(result.sample,true);plots.sync();return true}
  const previousTop=incremental&&scroll.scrollTop>0?Math.floor(scroll.scrollTop*scrollScale/pitch):-1;
  const topRow=rows[previousTop*columns];
- const result=matching(undefined,incremental);
- if(sortKey===orderKey){if(direction<0)result.reverse()}
- else{
-  const col=meta[sortKey]||metricData[sortKey];
-  result.sort((a,b)=>col[a]==null?(col[b]==null?a-b:1):col[b]==null?-1:direction*(col[a]-col[b])||a-b);
- }
- rows=result;rankAt.fill(-1);rows.forEach((v,i)=>rankAt[v]=i);
+ rows=result.rows;rankAt=result.rank;galleryMask=result.mask;
+ plots.present(result.sample,incremental);
  if(incremental){
   // Select matches is a snapshot. New arrivals may join the gallery but
   // must never silently join a user's selection or a bulk decision.
@@ -683,9 +708,14 @@ function updateRows(keep,incremental=false){
    scroll.scrollTop+=shift*pitch/scrollScale;
   }
   if($('hi').value==='0'&&rows.length)$('hi').value=Math.min(50,rows.length);
+ }else if(selectionAtStart!==selectionVersion){
+  // A new click on the old gallery wins over the default focus reset.
+  // Never transfer a decision target to an unrelated row after filtering.
+  keep=true;retainSelection();
+  if(rankAt[focus]<0)focus=anchor=(chosen.size?chosen[Symbol.iterator]().next().value:rows[0])??focus;
  }else if(!keep||rankAt[focus]<0){
   const prev=focus;focus=rows[0]??prev;anchor=focus;chosen=new Set(rows.slice(0,1));scroll.scrollTop=0;
- }else chosen=new Set([...chosen].filter(i=>rankAt[i]>=0));
+ }else retainSelection();
  if(!incremental){$('lo').value=1;$('hi').value=Math.min(50,rows.length)}
  $('empty').hidden=!!rows.length;
  $('sort').value=sortKey;
@@ -693,6 +723,7 @@ function updateRows(keep,incremental=false){
  if(offline){invalidate();if(keep)reveal(focus)}
  else reorder(keep&&!incremental);
  if(!incremental)inspect();
+ return true;
 }
 function clearFilter(){
  filter=null;$('min').value=$('max').value=$('classfilter').value='';$('skipmarks').checked=false;
@@ -736,12 +767,14 @@ function createImageCache(byteLimit,entryLimit){
 
 const cache=createImageCache(192*1024*1024,96);
 const thumbnails=!offline&&data.tileBatch?createThumbnailLoader(data.tileBatch,data.token):null;
+const displayPreview=createDisplayPreview(canvas,offline,drawField,commitTones);
 function plane(i){
- const kind=view(),key=kind+'/'+i+(offline?'':'/'+$('lp').value+'/'+$('contrast').value);
+ const {lp,contrast}=displayPreview.settings;
+ const kind=view(),key=kind+'/'+i+(offline?'':'/'+lp+'/'+contrast);
  const cached=cache.get(key);
  if(cached)return cached;
  const img=new Image();
- img.src=offline?data.planes[kind][i]:'field?'+new URLSearchParams({i,kind,lp:$('lp').value,contrast:$('contrast').value});
+ img.src=offline?data.planes[kind][i]:'field?'+new URLSearchParams({i,kind,lp,contrast});
  const item=img.decode().then(()=>{
   if(cache.get(key)===item)cache.put(key,item,img.naturalWidth*img.naturalHeight*4);
   return img;
@@ -755,7 +788,7 @@ function displayFilter(f,pixelsPerÅ){
  return 'contrast('+$('contrast').value+')'+(blur>0?' blur('+blur.toFixed(2)+'px)':'');
 }
 function thumbnailSpec(i,scale=+$('scale').value){
- const settings={kind:view(),scale,lp:+$('lp').value,contrast:+$('contrast').value};
+ const settings={kind:view(),scale,...displayPreview.settings};
  const params=new URLSearchParams({i,...settings}),item=[i];
  if(centers[i]||alignment!==data.alignment){
   const [x,y]=position(i);params.set('x',x);params.set('y',y);item.push(x,y);
@@ -764,8 +797,11 @@ function thumbnailSpec(i,scale=+$('scale').value){
 }
 function thumbnail(box,i,scale){
  const spec=thumbnailSpec(i,scale),marker=create('span',undefined,'pendingCrop');
- box.append(marker);
- function failed(){box.textContent='Unavailable';queueTileProgress()}
+ const key=[spec.settings.kind,scale,...spec.item].join('/');
+ const surface=displayPreview.prepare(box,key);
+ box.replaceChildren(marker);
+ if(surface)box.append(surface);
+ function failed(){displayPreview.prepare(box,null);box.textContent='Unavailable';queueTileProgress()}
  function show(blob){
   if(marker.parentNode!==box)return;
   if(thumbnails&&!blob){failed();return}
@@ -774,8 +810,14 @@ function thumbnail(box,i,scale){
   img.dataset.tileUrl=new URL(spec.key,location.href).href;
   // Only the compressed Blob remains in the LRU. Object URLs exist for
   // the duration of an individual image load, including detached tiles.
-  img.onload=()=>{if(blob)URL.revokeObjectURL(url);queueTileProgress()};
+  img.onload=()=>{
+   img.onload=img.onerror=null;
+   if(blob)URL.revokeObjectURL(url);
+   if(img.parentNode===box)displayPreview.loaded(box,key,img,scale*data.diameter,spec.settings);
+   queueTileProgress();
+  };
   img.onerror=()=>{
+   img.onload=img.onerror=null;
    if(blob){URL.revokeObjectURL(url);thumbnails.cache.remove(spec.key,blob)}
    if(img.parentNode===box)failed();
   };
@@ -785,8 +827,8 @@ function thumbnail(box,i,scale){
  else show(null);
 }
 function crop(box,i,scale=+$('scale').value){
- box.replaceChildren();
  if(!offline)return thumbnail(box,i,scale);
+ box.replaceChildren();
  const f=data.fields[i],im=data.images[f];
  const c=create('canvas'),size=180;c.width=c.height=size;box.append(c);
  plane(f).then(img=>{
@@ -907,6 +949,7 @@ function paint(update=false){
  }
  $('rangeinfo').textContent=rows.length?num(top+1)+'–'+num(bottom)+' of '+num(rows.length):'0 shown';
  thumbnails?.viewport(rows,top,bottom,a,b,columns,thumbnailSpec);
+ displayPreview.update();
  queueTileProgress();
 }
 scroll.onscroll=()=>{if(!frame)frame=requestAnimationFrame(()=>{frame=0;paint()})};
@@ -927,7 +970,7 @@ function choose(i,range=false,toggle=false){
  keepSelection();
  if(range&&rankAt[anchor]>=0&&rankAt[i]>=0){
   const a=rankAt[anchor],b=rankAt[i];
-  chosen=new Set(rows.slice(Math.min(a,b),Math.max(a,b)+1));
+  chosen=selection(Math.min(a,b),Math.max(a,b)+1);
  }else{
   anchor=i;
   if(toggle){if(chosen.has(i))chosen.delete(i);else chosen.add(i)}
@@ -936,9 +979,10 @@ function choose(i,range=false,toggle=false){
  focus=i;reveal(i);refreshStats();inspect();
 }
 function chooseRange(a,b){
+ if(rebuilding)return;
  if(!Number.isInteger(a)||!Number.isInteger(b)||a<1||b<a||b>rows.length)return say('Choose ranks between 1 and '+num(rows.length)+'.');
  keepSelection();
- chosen=new Set(rows.slice(a-1,b));focus=anchor=rows[a-1];reveal(focus);refreshStats();inspect();
+ chosen=selection(a-1,b);focus=anchor=rows[a-1];reveal(focus);refreshStats();inspect();
 }
 function transform(){
  const f=data.images[data.fields[focus]],w=canvas.clientWidth,h=canvas.clientHeight;
@@ -951,11 +995,19 @@ function point(i,t){
  return [t.x+(x+.5)*t.factor,t.y+(y+.5)*t.factor];
 }
 function drawField(){
- if(!fieldState||!fieldState.img)return;
- const {f,img}=fieldState,t=transform(),s=data.images[f],ratio=Math.min(2,devicePixelRatio||1);
+ if(!fieldState)return;
+ const img=displayPreview.fieldImage()||fieldState.img;
+ if(!img){
+  ctx.clearRect(0,0,canvas.width,canvas.height);$('fieldhint').hidden=false;
+  return;
+ }
+ const {f}=fieldState,t=transform(),s=data.images[f],ratio=Math.min(2,devicePixelRatio||1);
  const w=canvas.clientWidth,h=canvas.clientHeight;
  if(!w||!h)return;
- canvas.width=w*ratio;canvas.height=h*ratio;ctx.scale(ratio,ratio);
+ const width=Math.floor(w*ratio),height=Math.floor(h*ratio);
+ if(canvas.width!==width||canvas.height!==height){canvas.width=width;canvas.height=height}
+ ctx.setTransform(1,0,0,1,0,0);ctx.clearRect(0,0,width,height);ctx.scale(ratio,ratio);
+ ctx.save();
  ctx.filter=displayFilter(f,t.factor/s.psize_A);
  ctx.drawImage(img,t.x,t.y,t.wi,t.he);ctx.filter='none';
  if(markers){
@@ -991,13 +1043,18 @@ function drawField(){
  const unit=t.factor/s.psize_A,bar=[1,2,5,10,20,50,100,200,500,1000,2000,5000].filter(x=>x*unit<=w*.24).pop()||1;
  ctx.fillStyle='#08111ed9';ctx.fillRect(6,h-27,bar*unit+14,22);ctx.fillStyle='white';ctx.font='10px sans-serif';
  ctx.fillText(bar+' Å',12,h-14);ctx.fillRect(12,h-11,bar*unit,2);
+ ctx.restore();
 }
-function centerField(){
+let fieldFrame=0;
+function queueField(){
+ if(!fieldFrame)fieldFrame=requestAnimationFrame(()=>{fieldFrame=0;drawField()});
+}
+function centerField(defer=false){
  offset=[0,0];const t=transform(),p=point(focus,t);
  if(zoom>1)offset=[canvas.clientWidth/2-p[0],canvas.clientHeight/2-p[1]];
- drawField();
+ if(defer)queueField();else drawField();
 }
-function setZoom(factor){zoom=Math.max(1,Math.min(10,zoom*factor));centerField()}
+function setZoom(factor){zoom=Math.max(1,Math.min(10,zoom*factor));centerField(true)}
 function classPosterior(p){
  if(!Number.isFinite(p)||p<0||p>1)return '';
  if(p>0&&p<.001)return '<0.1%';
@@ -1070,7 +1127,8 @@ function inspect(){
  $('filename').textContent=im.name;$('filename').title=im.name+' · '+im.uid;
  $('fieldcount').textContent='M'+(f+1)+' · '+(relion?.filtered?byField[f].filter(classShown).length+'/':'')+byField[f].length+' picks';
  overlays.sync(f);
- const magnify=$('magnify'),cropKey=[i,view(),$('scale').value,$('lp').value,$('contrast').value,centers[i],alignment].join('/');
+ const {lp,contrast}=displayPreview.settings;
+ const magnify=$('magnify'),cropKey=[i,view(),$('scale').value,lp,contrast,centers[i],alignment].join('/');
  if(magnify.dataset.key!==cropKey){magnify.dataset.key=cropKey;crop(magnify,i)}
  inspectClass(i);
  const info=$('details'),status=l<0?'Rejected':l===0?'Undecided':l===1?'Accepted':classes[l-2];
@@ -1096,17 +1154,25 @@ function inspect(){
  // Set the viewport when selection changes, independently of image loading.
  // Switching sources, adjusting contrast and editing marks keep the same pan.
  const recenter=fieldState?.f!==f||(zoom>1&&fieldState.i!==i);
- const params=$('lp').value+'/'+$('contrast').value;
+ const params=lp+'/'+contrast;
  if(fieldState?.f===f&&fieldState.kind===view()&&fieldState.params===params){
   fieldState.i=i;
   if(recenter)centerField();else drawField();return;
  }
- const st=fieldState={i,f,kind:view(),params};
+ const st=fieldState={i,f,kind:view(),params},key=st.kind+'/'+f;
+ const surface=displayPreview.prepare(canvas,key);
  if(recenter)centerField();
- $('fieldhint').textContent='Loading…';$('fieldhint').hidden=false;
- ctx.clearRect(0,0,canvas.width,canvas.height);
- plane(f).then(img=>{if(fieldState!==st)return;st.img=img;$('fieldhint').hidden=true;drawField()})
-  .catch(()=>{if(fieldState===st)$('fieldhint').textContent='Field unavailable'});
+ $('fieldhint').textContent='Loading…';$('fieldhint').hidden=!!surface;
+ if(surface)drawField();else ctx.clearRect(0,0,canvas.width,canvas.height);
+ plane(f).then(img=>{
+  if(fieldState!==st)return;
+  st.img=img;displayPreview.loaded(canvas,key,img,im.shape[1]*im.psize_A,{lp,contrast});
+  $('fieldhint').hidden=true;drawField();
+ }).catch(()=>{
+  if(fieldState!==st)return;
+  displayPreview.prepare(canvas,null);ctx.clearRect(0,0,canvas.width,canvas.height);
+  $('fieldhint').hidden=false;$('fieldhint').textContent='Field unavailable';
+ });
 }
 function movePick(i,xy){
  if(!data.recenter)return;
@@ -1154,7 +1220,7 @@ function dragTo(e){
  drag.moved=true;
  if(drag.row===null)offset=[drag.offset[0]+dx,drag.offset[1]+dy];
  else drag.preview=[drag.xy[0]+dx/drag.factor,drag.xy[1]+dy/drag.factor];
- drawField();
+ queueField();
 }
 canvas.onpointermove=e=>{
  if(!drag){
@@ -1228,7 +1294,7 @@ function historyStep(back){
  const r=from.pop();to.push(r);edit(r,back);
 }
 function mark(ids,type){
- const added=ids instanceof Set?ids:new Set(ids);if(!added.size)return;
+ const added=ids===chosen||ids instanceof Set?ids:new Set(ids);if(!added.size)return;
  keepSelection();
  const after={positive:positive.filter(i=>!added.has(i)),negative:negative.filter(i=>!added.has(i))};
  if(type&&after.positive.length+after.negative.length+added.size>64)return say('Use up to 64 examples and counterexamples total.');
@@ -1281,8 +1347,21 @@ function switchView(kind,temporary=false){
  source=kind;flip=temporary;
  const next=imageAdjustments.get(view());
  $('contrast').value=next?.contrast??$('contrast').defaultValue;
- $('lp').value=next?.lp??'0';
+ setLowpass(+(next?.lp??0));
  renderDisplay();
+}
+function setLowpass(value){
+ const slider=$('lowpass'),select=$('lp');
+ const text=value?value+' Å':'Off';
+ const custom=select.querySelector('[data-custom]');
+ if(custom&&+custom.value!==value)custom.remove();
+ select.value=String(value);
+ if(!select.value){
+  const option=new Option(text,value,false,true);
+  option.dataset.custom='';select.add(option);
+ }
+ slider.value=value||slider.min;
+ slider.setAttribute('aria-valuetext',text);
 }
 function updateContrast(){
  const text=(+$('contrast').value).toFixed(1)+'×';
@@ -1301,7 +1380,15 @@ function highlightSource(){
  updateContrast();
 }
 function renderDisplay(){
+ displayPreview.reset();setLowpass(+$('lp').value);
  highlightSource();invalidate();refreshStats();inspect();films();
+}
+function commitTones(){
+ if(offline){renderDisplay();return}
+ // Keep the preview attached to its own crop until the exact image decodes.
+ for(const tile of tiles.values())crop(tile.querySelector('.photo'),+tile.dataset.row);
+ for(const button of document.querySelectorAll('.film button'))crop(button,+button.dataset.particle);
+ inspect();paint();
 }
 function download(text,name,type){
  const a=create('a'),url=URL.createObjectURL(new Blob([text],{type}));a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
@@ -1340,8 +1427,9 @@ async function csv(includeMeasurements){
 }
 // One bit per source row, independent of sort order and any active filters.
 function selectedMask(){
- const bytes=new Uint8Array(Math.ceil(n/8));
- for(const i of chosen)bytes[i>>>3]|=1<<(i&7);
+ const packed=chosen instanceof GallerySelection;
+ const bytes=packed?chosen.bits.slice():new Uint8Array(Math.ceil(n/8));
+ for(const i of packed?chosen.extra:chosen)bytes[i>>>3]|=1<<(i&7);
  let text='';
  for(let i=0;i<bytes.length;i+=16384)text+=String.fromCharCode(...bytes.subarray(i,i+16384));
  return btoa(text);
@@ -1571,8 +1659,22 @@ document.querySelectorAll('[data-kind]').forEach(b=>{
 });
 $('size').oninput=()=>{layout();reveal(focus)};
 $('scale').oninput=updateCropWidth;
-$('contrast').oninput=updateContrast;
-for(const k of ['scale','contrast','lp'])$(k).onchange=renderDisplay;
+$('scale').onchange=renderDisplay;
+for(const control of [$('contrast'),$('lowpass')]){
+ let dragging=false;
+ control.onpointerdown=()=>{dragging=true};
+ control.onpointercancel=control.onpointerup=control.onlostpointercapture=()=>{
+  dragging=false;if(displayPreview.editing)displayPreview.input(true);
+ };
+ control.onchange=control.oninput=e=>{
+  if(control.id==='contrast')updateContrast();
+  else setLowpass(control.value===control.min?0:+control.value);
+  displayPreview.input(!dragging||e.type==='change');
+ };
+}
+$('lp').onchange=()=>{
+ setLowpass(+$('lp').value);displayPreview.input(false);displayPreview.finish();
+};
 on('resetview',()=>{$('size').value=128;$('scale').value=1.5;$('lp').value=0;$('contrast').value=1;$('showClass2d').checked=true;renderDisplay()});
 on('positive',()=>mark(chosen,1));on('negative',()=>mark(chosen,-1));
 on('resetmarks',()=>{if(positive.length+negative.length)mark(positive.concat(negative),0);dropScore();return rebuild(true)});
@@ -1630,6 +1732,7 @@ async function start(){
  setOptions('source',imageOptions,data.initialKind||source);
  setOptions('statsSource',imageOptions,data.initialStats||'raw');
  setOptions('lp',[[0,'Off'],...[15,20,25,30,40,50,75,100,150,200].filter(x=>x>=data.low[0]&&x<=data.low[1]).map(x=>[x,x+' Å'])]);
+ $('lowpass').min=Math.ceil(data.low[0])-1;$('lowpass').max=Math.floor(data.low[1]);setLowpass(0);
  const d=create(offline?'select':'input');d.id='diameter';d.setAttribute('aria-label','Scoring diameter in angstroms');
  $('diameterbox').append(d);
  if(offline)setOptions('diameter',data.diameters.slice().sort((a,b)=>a-b),data.diameter);

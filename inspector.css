@@ -64,7 +64,11 @@ main{min-height:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(370px,3
 .seg button.active,.seg button.active:hover{background:var(--soft);color:var(--ink);box-shadow:inset 0 0 0 1px var(--active-line)}
 .shelf{gap:12px;font-size:12px}.shelf input[type=number]{width:68px}
 #imageAdjustments{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
-#displayKind{color:var(--accent);border-left:1px solid var(--line);padding-left:12px;min-width:11ch}
+.displayNote{color:var(--accent);border-left:1px solid var(--line);padding-left:12px;min-width:11ch;display:grid;align-content:center;line-height:1.2;min-height:30px}
+#displayStatus{color:var(--amber);font-size:11px}
+.lowpassControls{display:inline-flex;gap:6px;align-items:center}
+#lp{width:75px}
+#lowpass,#contrast{width:clamp(76px,6vw,110px)}
 #contrastValue{min-width:4ch;font-variant-numeric:tabular-nums}
 @media(max-width:480px){#imageAdjustments{display:contents}}
 #plots svg{vertical-align:-2px;margin-right:3px;color:var(--accent)}
@@ -150,6 +154,8 @@ progress::-moz-progress-bar{background:var(--accent)}
 .tile .photo,#magnify,.film button,.examplethumb{background:repeating-conic-gradient(var(--surface) 0 25%,var(--panel) 0 50%) 0/14px 14px;overflow:hidden}
 .tile .photo{flex:1;position:relative}
 .photo img,.photo canvas,#magnify img,#magnify canvas,.film img,.film canvas,.examplethumb img,.examplethumb canvas{display:block;width:100%;height:100%;object-fit:contain}
+#magnify,.film button{position:relative}
+.tonePreview{position:absolute;inset:0;pointer-events:none}
 .tile .caption{display:flex;justify-content:space-between;align-items:center;font-size:11px;line-height:22px;height:22px;color:var(--muted);gap:3px;padding:0 6px}
 .caption b{font-weight:500;overflow:hidden;text-overflow:ellipsis}
 .tile:hover:not(:disabled){border-color:var(--cyan)}

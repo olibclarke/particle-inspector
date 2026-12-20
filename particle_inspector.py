@@ -286,11 +286,13 @@ def html(boot):
     template = (HERE / 'inspector.html').read_text()
     return (template.replace('/* STYLE */', (HERE / 'inspector.css').read_text())
             .replace('/* MATH */', (HERE / 'inspector_rank.js').read_text())
-            .replace('/* PLOTS */', (HERE / 'inspector_plots.js').read_text())
+            .replace('/* PLOTS */', (HERE / 'inspector_worker.js').read_text() + '\n' +
+                     (HERE / 'inspector_plots.js').read_text())
             .replace('/* OVERLAYS */', (HERE / 'inspector_overlays.js').read_text())
             .replace('/* WIRE */', (HERE / 'inspector_wire.js').read_text())
             .replace('/* THUMBS */', (HERE / 'inspector_thumbs.js').read_text())
-            .replace('/* CLIENT */', (HERE / 'inspector.js').read_text())
+            .replace('/* CLIENT */', (HERE / 'inspector_display.js').read_text() + '\n' +
+                     (HERE / 'inspector.js').read_text())
             .replace('/* DATA */', encode(boot).replace('<', r'\u003c')))
 
 
@@ -596,13 +598,15 @@ class App:
                                          on_batch=score_ready if run and positive else None)
         scores = None
         if positive:
+            accelerator = self.images.accelerator
+            rank = accelerator.ranker(n) if accelerator is not None else ncc.rank
             # Use the same contiguous, source-order blocks for final scores on
             # both cold and warm searches. BLAS rounding can depend on block size.
             if scorer is not None:
                 report('finalizing', n, n)
-                scores = ncc.rank(desc, positive, negative)
+                scores = rank(desc, positive, negative)
             else:
-                scores = ncc.rank(desc, positive, negative, on_batch=record)
+                scores = rank(desc, positive, negative, on_batch=record)
         report('returning', n, n)
         if binary:
             return dict(scores=scores, metrics=metrics if body.get('includeMetrics', True) else None)
@@ -634,7 +638,8 @@ class App:
                 if step['kind'] == kind:
                     done = step['done']
                     break
-        result = bank.measurements(kind, diameter, start, done=done, centers=centers)
+        result = bank.measurements(kind, diameter, start, done=done, centers=centers,
+                                   limit=body.get('limit', 16384))
         result['paused'] = bool(status and status['paused'])
         if not binary:
             result['rows'] = column(result['rows'])
@@ -801,7 +806,7 @@ class Handler(BaseHTTPRequestHandler):
         self.send_header('Cross-Origin-Resource-Policy', 'same-origin')
         self.send_header('Content-Security-Policy', "default-src 'self'; img-src 'self' data: blob:; "
                          "script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; "
-                         "frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
+                         "worker-src blob:; frame-ancestors 'none'; form-action 'none'; base-uri 'none'")
         self.end_headers()
         self.wfile.write(payload)
 
@@ -894,6 +899,8 @@ class Handler(BaseHTTPRequestHandler):
                           can_publish=bool(app.src['publish']))
             if primary:
                 health['open_review'] = True
+            if app.images.accelerator is not None:
+                health['cuda'] = app.images.accelerator.status()
             # Older Lab Tunnels registrations match a literal substring in this response.
             if os.environ.get('INSPECTOR_LEGACY_PROBE') == '1':
                 health['legacy'] = dict(app='Particle Curator')
@@ -959,6 +966,7 @@ class PrivateServer(ThreadingUnixStreamServer):
 def checked_app(src, args, review_name):
     app = App(src, review_root(src['identity'], args.data), review_name, workers=args.workers,
               score_on=args.score_on, stats_on=args.stats_on)
+    app.images.accelerator = getattr(args, 'accelerator', None)
     if not args.offline and (src.get('endpoints') or args.star):
         print(f"Checking first crop on {', '.join(src['sources'])} micrographs…", flush=True)
         for kind in src['sources']:
@@ -1048,6 +1056,10 @@ def main(argv=None):
                         help='Start with background descriptor and image statistics preparation paused.')
     parser.add_argument('--workers', type=int, choices=(4, 8), default=4,
                         help='CPU workers for descriptor preparation and uncached searches (default 4).')
+    parser.add_argument('--cuda-device', metavar='PCI_ID',
+                        help='Opt in to bounded NVIDIA search on a designated GPU by physical PCI bus ID (Linux).')
+    parser.add_argument('--cuda-prep', action='store_true',
+                        help='Also accelerate eligible descriptor crops and raw binning with --cuda-device.')
     parser.add_argument('--denoised', help='Denoised exposure job or JOB:OUTPUT.')
     parser.add_argument('--metrics', help='Optional UID-matched particle metrics job or JOB:OUTPUT.')
     parser.add_argument('--overlay', action='append', default=[], metavar='JOB:OUTPUT',
@@ -1068,6 +1080,16 @@ def main(argv=None):
         args.choose = True
     if not 0 <= args.port <= 65535:
         parser.error('--port must be between 0 (automatic) and 65535.')
+    if args.cuda_prep and not args.cuda_device:
+        parser.error('--cuda-prep requires --cuda-device with an explicit PCI bus ID.')
+    if args.cuda_device is not None:
+        from inspector_cuda import Accelerator
+        if args.offline:
+            parser.error('CUDA is only available for live server reviews.')
+        try:
+            args.accelerator = Accelerator(args.cuda_device, prepare=args.cuda_prep)
+        except ValueError as exc:
+            parser.error(str(exc))
     if args.diameter is not None and not 0 < args.diameter < float('inf'):
         parser.error('--diameter must be positive and finite.')
     if args.socket and (args.offline or args.open or not 1 <= args.port <= 65535):
@@ -1097,6 +1119,14 @@ def main(argv=None):
         parser.error('Use --star FILE --diameter Å, --preview DIR or PROJECT PARTICLES MICROGRAPHS --diameter Å.')
     os.umask(0o077)
     imports()
+    try:
+        return launch(args)
+    finally:
+        if args.cuda_device:
+            args.accelerator.close()
+
+
+def launch(args):
     if not (args.star or args.preview or args.p11):
         return serve_app(args, chooser_app(args))
     print('Reading particle and micrograph metadata…', flush=True)

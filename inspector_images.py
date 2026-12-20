@@ -258,6 +258,7 @@ class Images:
         self._loading = {}
         self._reads = _ReadQueue(self.lock)
         self.workers = workers
+        self.accelerator = None
         # Bound display work separately since a filtered plane needs a raw plane.
         self._display_slots = BoundedSemaphore(2)
         self._batch_slots = BoundedSemaphore(3)
@@ -343,7 +344,13 @@ class Images:
         def load():
             row = self.src['images'][index]
             if lowpass is None:
-                a = np.asarray(self.src['read'](index, kind), dtype=np.float32)
+                reader = self.src.get('read_accelerated')
+                if (kind == 'raw' and reader is not None and self.accelerator is not None
+                        and self.accelerator.prepare and getattr(self._reads.scope, 'preparing', False)):
+                    pixels = reader(index, kind, accelerator=self.accelerator)
+                else:
+                    pixels = self.src['read'](index, kind)
+                a = np.asarray(pixels, dtype=np.float32)
                 if a.shape != tuple(row['shape']) or not np.isfinite(a).all():
                     raise ValueError('Micrograph shape or pixel values disagree with the source.')
                 return a
@@ -503,6 +510,11 @@ class Images:
                 check_stop()
             a = self._plane(index, kind)
             width = 1.5 * diameter / self.src['images'][index]['psize_A']
+            if self.accelerator is not None and getattr(self._reads.scope, 'preparing', False):
+                crops = self.accelerator.crops(a, entries, width)
+                if crops is not None:
+                    out[[i for i, _ in entries]] = crops
+                    continue
             for i, center in entries:
                 out[i] = _crop(a, center, width, 96, False)
         return out

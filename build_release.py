@@ -13,6 +13,7 @@ APP = (
     'inspector_hub.py', 'inspector_choices.py', 'inspector_chooser.html', 'inspector_chooser.js',
     'cs_bridge.py', 'picker_login.py', 'teach_display.py', 'teach_import.py',
     'inspector.css', 'inspector.html', 'inspector.js', 'inspector_rank.js', 'inspector_plots.js',
+    'inspector_worker.js', 'inspector_display.js', 'inspector_cuda.py', 'inspector_cuda_prep.py',
     'inspector_overlays.js', 'inspector_wire.js', 'inspector_wire.py', 'inspector_thumbs.js',
     'requirements.txt', 'LICENSE', 'NOTICE', 'GUIDE.md',
 )
@@ -20,6 +21,7 @@ REPOSITORY = APP + (
     'README.md', 'build_release.py', '.gitignore', '.github/workflows/test.yml',
     'test_app.py', 'test_class2d.py', 'check_class2d.py', 'check_export.py',
     'test_choices.py', 'test_hub.py', 'check_chooser.py',
+    'test_cuda.py', 'test_cuda_prep.py', 'check_worker.py', 'check_display.py',
     'test_inspector_bridge.py', 'test_inspector_features.py',
     'test_inspector_images.py', 'test_inspector_rank.py', 'test_inspector_relion.py',
     'test_inspector_star.py', 'test_offline_rank.py', 'test_relion_mrc.py', 'test_release.py',

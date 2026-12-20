@@ -69,21 +69,21 @@ def check(page):
         # Check exact membership, descending sort order and virtualized tiles.
         expected = [i for i in reversed(range(36 if filtered else 0, 72))
                     if i % 6 in xs and i // 6 % 6 in ys]
-        page.wait_for_function('size => rows.length === size', arg=len(expected) * (N // 72))
+        page.wait_for_function('size => !rebuilding && rows.length === size', arg=len(expected) * (N // 72))
         assert page.evaluate('''ids => rows.every((i,j) => i % 72 === ids[j % ids.length]
             && (!j || i < rows[j-1])) && tiles.size > 0 && tiles.size < 150 &&
             [...tiles.entries()].every(([rank,t]) => rows[rank] === +t.dataset.row)''', expected)
 
     def axis(key, name):
         page.select_option('#plot' + key, name)
-        page.wait_for_function('key => meta[key]?.length === n', arg=name)
+        page.wait_for_function('key => !rebuilding && meta[key]?.length === n', arg=name)
 
     def stats(*counts):
         page.wait_for_function("""counts => counts.every(value =>
             $('plotStats').textContent.includes(value))""", arg=[f'{n:,}' for n in counts])
 
     def brush(start, end=None):
-        page.wait_for_function("plots.frame && plots.x && !$('plotPanel').hidden")
+        page.wait_for_function("!rebuilding && plots.frame && plots.x && !$('plotPanel').hidden")
         box = page.locator('#plotCanvas').bounding_box()
         frame = page.evaluate('plots.frame')
         # The zero-valued particles fall in the center bin, or at the
