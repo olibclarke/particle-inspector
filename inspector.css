@@ -19,6 +19,7 @@ footer{border-top:1px solid var(--line);padding-block:11px}
 .brand{font-size:17px;font-weight:620;letter-spacing:-.4px;white-space:nowrap}
 .brand svg{color:var(--accent)}
 #dataset{border-left:1px solid var(--line);padding-left:18px;margin-left:8px;overflow:hidden;white-space:nowrap;text-overflow:ellipsis;color:var(--accent)}
+#openReviews{color:var(--accent);font-weight:600;white-space:nowrap;text-underline-offset:3px}
 .chip{background:var(--soft);color:var(--accent);border:1px solid var(--control-line);border-radius:5px;padding:2px 7px;font-size:11px;white-space:nowrap}
 #saved,.quiet,#fieldcount,#range,#ranknote,#filename{color:var(--muted);font-size:12px}
 .space{flex:1}

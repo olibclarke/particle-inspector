@@ -21,6 +21,8 @@ import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from urllib.parse import urlsplit, parse_qs
 
+from inspector_hub import Chooser
+
 HERE = Path(__file__).resolve().parent
 LIVE = Path(os.environ.get("LIVE_PICKER_SOURCE", HERE.parent / "live-picker")).expanduser().resolve()
 LOCAL_BENCHMARK = (HERE / 'benchmark_p11.py').is_file()
@@ -48,7 +50,15 @@ def imports():
     from scipy.spatial import cKDTree
 
 
-def source(args):
+def account(args):
+    info = args.instance_info or Path.home()/'instance_info.json'
+    if args.login or (not args.instance_info and not info.exists()):
+        from picker_login import select_account
+        return select_account(renew=args.login, interactive=True)
+    return info
+
+
+def source(args, auth=None):
     if args.star:
         from inspector_relion import open_relion
         return open_relion(args.star, diameter=args.diameter, project_dir=args.project_dir,
@@ -60,10 +70,7 @@ def source(args):
         from benchmark_p11 import load_p11
         return load_p11(args.p11_root, args.diameter or 500)
     from inspector_bridge import open_connected
-    info = args.instance_info
-    if args.login or (not info and not (Path.home() / 'instance_info.json').exists()):
-        from picker_login import select_account
-        info = select_account(renew=args.login, interactive=True)
+    info = auth if auth is not None else account(args)
     jobs = {k: getattr(args, k) for k in ('particles', 'micrographs', 'denoised', 'metrics')}
     while True:
         try:
@@ -806,6 +813,40 @@ class Handler(BaseHTTPRequestHandler):
         if (host not in (f'127.0.0.1:{self.server.server_port}', f'localhost:{self.server.server_port}')
                 or (origin or self.command == 'POST') and origin != 'http://' + host):
             return self.send({'error':'Use the local app address.'}, status=403)
+        if isinstance(app, Chooser):
+            if not u.path.startswith('/review/'):
+                if app.primary and u.path not in (app.path, '/projects', '/check-source',
+                                                  '/open-review', '/close-review'):
+                    return self.review(app.primary, u, chooser=app.path, primary=True)
+                return self.choose(app, u.path)
+            match = re.fullmatch(r'/review/([a-f0-9]{24})/([a-z0-9]*)', u.path)
+            if not match:
+                return self.send({'error':'Unknown review.'}, status=404)
+            with app.review(match[1]) as review:
+                if review is None:
+                    if self.command == 'GET' and not match[2]:
+                        return self.send(f'<p>This review has closed. <a href="{app.path}">Open a review</a></p>'.encode(),
+                                         'text/html; charset=utf-8', status=410)
+                    return self.send({'error':'Review closed. Return to the chooser.'}, status=410)
+                return self.review(review, u._replace(path='/'+match[2]), chooser=app.path)
+        return self.review(app, u)
+
+    def choose(self, chooser, path):
+        if self.command == 'GET':
+            if path == chooser.path:
+                return self.send(chooser.page().encode('utf8'), 'text/html; charset=utf-8')
+            if path == '/health':
+                return self.send(dict(app='Particle Inspector', particles=0, fields=0, live=True,
+                                      can_publish=not chooser.read_only, chooser=True))
+        elif path in ('/projects','/check-source','/open-review','/close-review'):
+            size = int(self.headers.get('Content-Length', '0'))
+            if not 1 <= size <= 16384 or self.headers.get_content_type() != 'application/json':
+                raise ValueError('Invalid chooser request.')
+            body = json.loads(self.rfile.read(size))
+            return self.send(chooser.post(path[1:], body))
+        return self.send({'error':'Unknown chooser request.'}, status=404)
+
+    def review(self, app, u, *, chooser=None, primary=False):
         binary = self.headers.get('Accept') == wire.MIME
         if self.command == 'POST':
             size = int(self.headers.get('Content-Length', '0'))
@@ -830,6 +871,8 @@ class Handler(BaseHTTPRequestHandler):
         if u.path == '/':
             with app.lock:
                 boot = app.metadata(defer=len(app.src['uids']) >= 1024)
+            if chooser:
+                boot['chooser'] = chooser
             return self.send(html(boot).encode('utf8'), 'text/html; charset=utf-8')
         if u.path == '/preparation':
             return self.send(app.preparation.status() if app.preparation else None)
@@ -849,6 +892,8 @@ class Handler(BaseHTTPRequestHandler):
             health = dict(app='Particle Inspector', particles=len(app.src['uids']),
                           fields=len(app.src['images']), live=bool(app.src.get('endpoints')),
                           can_publish=bool(app.src['publish']))
+            if primary:
+                health['open_review'] = True
             # Older Lab Tunnels registrations match a literal substring in this response.
             if os.environ.get('INSPECTOR_LEGACY_PROBE') == '1':
                 health['legacy'] = dict(app='Particle Curator')
@@ -911,12 +956,77 @@ class PrivateServer(ThreadingUnixStreamServer):
             self.bound_path = None
 
 
+def checked_app(src, args, review_name):
+    app = App(src, review_root(src['identity'], args.data), review_name, workers=args.workers,
+              score_on=args.score_on, stats_on=args.stats_on)
+    if not args.offline and (src.get('endpoints') or args.star):
+        print(f"Checking first crop on {', '.join(src['sources'])} micrographs…", flush=True)
+        for kind in src['sources']:
+            app.images.tile(0, kind)
+    return app
+
+
+def chooser_app(args):
+    from inspector_bridge import open_connected
+    auth = account(args)
+    primary = None
+    fresh = copy(args)
+    if not args.choose:
+        print('Reading particle and micrograph metadata…', flush=True)
+        args.project = cs.ident(args.project, 'P')
+        src = source(args, auth)
+        if args.overlay:
+            src['initial_overlays'] = args.overlay
+        primary = checked_app(src, args, args.review_name)
+        # A new job may only have original images, even if the first job
+        # explicitly requested a denoised similarity or statistics source.
+        fresh.score_on, fresh.stats_on = None, 'raw'
+
+    def load(settings):
+        options = dict(settings)
+        name = options.pop('review_name')
+        directory = args.project_dir
+        if primary and options['project'] != args.project:
+            directory = None
+        src = open_connected(**options, instance_info=auth, project_dir=directory)
+        return checked_app(src, fresh, name)
+
+    return Chooser(args, auth, load, primary)
+
+
+def serve_app(args, app):
+    server = PrivateServer(args.socket, args.port) if args.socket else ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
+    with server as http:
+        http.app = app
+        initial = app.primary if isinstance(app, Chooser) else app
+        if initial is None:
+            label = 'Choose a CryoSPARC project and jobs in the browser.'
+        else:
+            initial.start_preparation(paused=args.no_precompute)
+            label = f"{initial.src['name']}  {len(initial.src['uids']):,} particles."
+        url = f'http://127.0.0.1:{http.server_port}/'
+        print(f"{url}  {label} Control-C stops the app.", flush=True)
+        try:
+            if args.open:
+                import webbrowser
+                webbrowser.open(url)
+            http.serve_forever()
+        except KeyboardInterrupt:
+            pass
+        finally:
+            if isinstance(app, Chooser):
+                app.close()
+            else:
+                app.preparation.close()
+
+
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__, allow_abbrev=False,
         epilog='Example: python particle_inspector.py P1 J12:particles J3:exposures --diameter 180 --preview-fields 8 --open')
     for field in ('project','particles','micrographs'):
         parser.add_argument(field, nargs='?')
     inputs = parser.add_mutually_exclusive_group()
+    inputs.add_argument('--choose', action='store_true', help='Open the CryoSPARC chooser (default without job IDs). Use with IDs to prefill the form.')
     parser.set_defaults(p11=False, sample=False)
     if LOCAL_BENCHMARK:
         inputs.add_argument('--p11', action='store_true', help='Use the local benchmark catalog (preview only).')
@@ -954,6 +1064,8 @@ def main(argv=None):
     parser.add_argument('--open', action='store_true', help='Open the browser on this machine.')
     parser.add_argument('--offline', type=Path, help='Make a self-contained HTML file from a preview dataset.')
     args = parser.parse_args(argv)
+    if not any((args.star, args.preview, args.p11, args.project, args.particles, args.micrographs)):
+        args.choose = True
     if not 0 <= args.port <= 65535:
         parser.error('--port must be between 0 (automatic) and 65535.')
     if args.diameter is not None and not 0 < args.diameter < float('inf'):
@@ -975,6 +1087,9 @@ def main(argv=None):
                  args.offline, args.login, args.instance_info))
                 or args.alignment != 'stored' or args.score_on == 'denoised' or args.stats_on == 'denoised'):
             parser.error('Use --star with original micrographs and optional --apply-origins.')
+    elif args.choose:
+        if args.offline or args.overlay:
+            parser.error('Use --choose for live reviews and add overlays inside each review.')
     elif args.p11 or args.preview:
         if any((args.project, args.particles, args.micrographs, args.denoised, args.metrics)):
             parser.error('Choose one local preview or the connected job inputs.')
@@ -982,14 +1097,13 @@ def main(argv=None):
         parser.error('Use --star FILE --diameter Å, --preview DIR or PROJECT PARTICLES MICROGRAPHS --diameter Å.')
     os.umask(0o077)
     imports()
+    if not (args.star or args.preview or args.p11):
+        return serve_app(args, chooser_app(args))
     print('Reading particle and micrograph metadata…', flush=True)
     src = source(args)
-    if args.overlay:
-        src['initial_overlays'] = args.overlay
     if args.sample:
         src = subset(src, [9,18,24,27,30,42,49,65,70,74,80,88,96,102,108,111])
-    app = App(src, review_root(src['identity'], args.data), args.review_name, workers=args.workers,
-              score_on=args.score_on, stats_on=args.stats_on)
+    app = checked_app(src, args, args.review_name)
     if args.offline:
         diameters = [src['diameter']]
         if args.p11:
@@ -999,25 +1113,7 @@ def main(argv=None):
             import webbrowser
             webbrowser.open(args.offline.resolve().as_uri())
         return
-    if src.get('endpoints') or args.star:
-        print(f"Checking first crop on {', '.join(src['sources'])} micrographs…", flush=True)
-        for kind in src['sources']:
-            app.images.tile(0, kind)
-    server = PrivateServer(args.socket, args.port) if args.socket else ThreadingHTTPServer(('127.0.0.1', args.port), Handler)
-    with server as http:
-        http.app = app
-        app.start_preparation(paused=args.no_precompute)
-        url = f'http://127.0.0.1:{http.server_port}/'
-        print(f"{url}  {src['name']}  {len(src['uids']):,} particles. Control-C stops the app.", flush=True)
-        if args.open:
-            import webbrowser
-            webbrowser.open(url)
-        try:
-            http.serve_forever()
-        except KeyboardInterrupt:
-            pass
-        finally:
-            app.preparation.close()
+    serve_app(args, app)
 
 
 if __name__ == '__main__':

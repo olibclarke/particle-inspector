@@ -1,0 +1,157 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Open review · Particle Inspector</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none' stroke='%23b9d9eb' stroke-width='3'%3E%3Ccircle cx='10' cy='9' r='5.5'/%3E%3Ccircle cx='23' cy='13' r='5.5'/%3E%3Ccircle cx='12' cy='23' r='5.5'/%3E%3C/svg%3E">
+<style>
+/* STYLE */
+body{display:block;height:auto;overflow:auto}
+header .chip{display:inline}
+a{color:var(--accent);text-underline-offset:3px}
+main{display:block;max-width:880px;padding:clamp(18px,4vh,42px) 20px;margin:auto}
+h1{font-size:24px;letter-spacing:-.5px;font-weight:620;margin:0 0 4px}
+h2{font-size:15px;font-weight:600;margin:0}
+p{margin:0;color:var(--muted);line-height:1.55;overflow-wrap:anywhere}
+form,#reviews{margin:18px 0;background:var(--panel);border:1px solid var(--line);border-radius:12px}
+fieldset{padding:0;margin:0;min-width:0;border:none}
+.sources,.settings,.launch{padding:18px 22px}
+.sources,.settings{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:15px 18px}
+.settings,.launch{border-top:1px solid var(--line)}
+label{display:block;font-size:13px;font-weight:540;color:var(--ink);white-space:normal}
+label small,small,.hint{color:var(--muted);font-weight:400;font-size:12px}
+small{display:block;overflow-wrap:anywhere}
+label small{display:inline;margin-left:4px}
+:is(input:not([type=checkbox]),select){min-width:0;width:100%;max-width:100%;margin-top:5px;min-height:36px}
+input::placeholder{color:#829bb6;opacity:1}
+input:disabled,select:disabled{opacity:.65}
+#project-field,#access{grid-column:1/-1}
+#project-field{position:relative}
+.projectTools{display:flex;align-items:center;gap:8px}
+.projectTools button{margin-top:5px;min-height:36px}
+#project{padding-right:35px}
+#show-projects{margin-left:-42px;background:none;border:none;min-width:33px;color:var(--accent)}
+#show-projects:hover{color:var(--ink)}
+#project-list{position:absolute;z-index:2;left:0;right:0;top:66px;max-height:min(300px,45vh);overflow:auto;background:var(--input);border:1px solid var(--active-line);border-radius:var(--radius);padding:5px;box-shadow:0 12px 32px #0007}
+#project-list>div,#project-list>small{padding:9px;border-radius:5px;overflow-wrap:anywhere}
+[role=option]{cursor:pointer}
+[role=option]:hover,[role=option][aria-selected=true]{background:var(--soft);color:var(--accent-hover)}
+#projectNote:not(:empty){margin-top:4px}
+.output select{color:var(--green);background:var(--inset);font-size:12px;min-height:32px}
+.output select:invalid{color:var(--amber)}
+#access{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#access label{display:flex;align-items:center;gap:7px;cursor:pointer}
+#access input{width:15px;height:15px}
+.launch{background:var(--inset);border-radius:0 0 12px 12px;display:flex;align-items:center;gap:12px;flex-wrap:wrap}
+.feedback{flex:1 1 250px;min-width:0}
+.launch button{min-height:36px;flex:1 0 auto;transition:none}
+.launch .bar{flex-wrap:wrap}
+[role=alert]{color:var(--red)}
+#sourceStatus.busy{display:flex;gap:10px;align-items:center}
+.busy::before{content:"";border:2px solid var(--control-line);border-top-color:var(--accent);border-radius:50%;height:14px;width:14px;flex-shrink:0;animation:spin .75s linear infinite}
+@keyframes spin{to{transform:rotate(360deg)}}
+@media(prefers-reduced-motion:reduce){.busy::before{animation:none}}
+#reviews{padding:14px 22px}
+.review{margin-top:10px;border-top:1px solid var(--line);display:flex;align-items:center;gap:10px;flex-wrap:wrap;padding:12px 0 0}
+.review>div{flex:1 1 200px;min-width:0;overflow-wrap:anywhere}
+.review a{font-weight:550}
+.review button{color:var(--muted);background:none}
+.review button:hover{color:var(--red)}
+@media(max-width:620px){
+ main{padding:18px 12px}
+ .sources,.settings{grid-template-columns:minmax(0,1fr);gap:12px}
+ .sources,.settings,.launch,#reviews{padding:14px}
+ .launch .bar{width:100%}
+ #access{gap:3px}
+}
+</style>
+</head>
+<body>
+<header>
+  <div class="brand"><svg aria-hidden="true" width="28" height="28" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="10" cy="9" r="5.5"/><circle cx="23" cy="13" r="5.5"/><circle cx="12" cy="23" r="5.5"/><circle cx="12" cy="23" r="1.75" fill="currentColor"/></svg>Particle Inspector</div>
+  <span class="chip">CryoSPARC</span><span class="space"></span><a id="reviewLink" href="#reviews" hidden></a>
+</header>
+<main>
+  <h1>Open a review</h1>
+  <p>Choose a project, then enter job IDs, paste job links or specify outputs such as J12:particles.</p>
+  <form id="chooser" autocomplete="off" spellcheck="false" novalidate>
+    <fieldset id="inputs">
+      <div class="sources">
+        <div id="project-field">
+          <label for="project">Project</label>
+          <div class="projectTools">
+            <input id="project" role="combobox" aria-autocomplete="list" aria-controls="project-list" aria-expanded="false" aria-describedby="projectNote" placeholder="Search by name or enter a project ID" required>
+            <button type="button" id="show-projects" aria-label="Choose CryoSPARC project" aria-controls="project-list" title="Browse projects">▾</button>
+            <button type="button" id="reloadProjects" title="Refresh project list">Refresh</button>
+          </div>
+          <div role="listbox" id="project-list" aria-label="CryoSPARC projects" hidden></div>
+          <small id="projectNote" role="status"></small>
+        </div>
+        <div>
+          <label for="particles">Particles</label>
+          <input id="particles" required placeholder="J12 or J12:particles">
+          <div class="output" id="choices-particles"></div>
+        </div>
+        <div>
+          <label for="micrographs">Aligned micrographs</label>
+          <input id="micrographs" required placeholder="J3 or J3:exposures">
+          <div class="output" id="choices-micrographs"></div>
+        </div>
+        <div>
+          <label for="denoised">Denoised micrographs <small>Optional</small></label>
+          <input id="denoised" placeholder="Only for a separate denoising job">
+          <div class="output" id="choices-denoised"></div>
+        </div>
+        <div>
+          <label for="metrics">Particle metrics <small>Optional</small></label>
+          <input id="metrics" placeholder="Additional scores matched by particle UID">
+          <div class="output" id="choices-metrics"></div>
+        </div>
+      </div>
+      <div class="settings">
+        <div>
+          <label for="diameter">Particle diameter (Å)</label>
+          <input id="diameter" type="number" min="0" step="any" required placeholder="e.g. 180">
+        </div>
+        <div>
+          <label for="alignment">Particle centers</label>
+          <select id="alignment"><option value="stored">Stored coordinates</option><option value="2D">Apply 2D shifts</option><option value="3D">Apply 3D shifts</option></select>
+        </div>
+        <div>
+          <label for="preview_fields">Micrograph limit <small>Optional</small></label>
+          <input id="preview_fields" type="number" min="1" step="1" placeholder="All occupied micrographs">
+        </div>
+        <div>
+          <label for="review_name">Review name <small>Optional</small></label>
+          <input id="review_name" maxlength="48" pattern="[A-Za-z0-9_\-]+" title="Choose letters, numbers, underscores or hyphens." placeholder="Default review for this dataset">
+        </div>
+        <div id="access">
+          <label><input id="read_only" type="checkbox">Read-only in CryoSPARC</label>
+          <small>Review and download locally with job creation disabled.</small>
+        </div>
+      </div>
+    </fieldset>
+    <div class="launch">
+      <div class="feedback">
+        <p id="sourceStatus" role="status"></p>
+        <p id="sourceError" role="alert"></p>
+      </div>
+      <div class="bar">
+        <button type="submit" id="checkSource" class="action">Check sources</button>
+        <button type="button" id="openReview" disabled>Open review</button>
+      </div>
+    </div>
+  </form>
+  <section id="reviews" hidden aria-labelledby="activeTitle">
+    <h2 id="activeTitle">Active reviews</h2>
+    <p id="reviewError" role="alert"></p>
+    <div id="reviewList"></div>
+  </section>
+</main>
+<script id="data" type="application/json">/* DATA */</script>
+<script>
+/* CLIENT */
+</script>
+</body>
+</html>

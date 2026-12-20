@@ -80,7 +80,7 @@ function createThumbnailLoader(limit,token){
  async function send(batch){
   let images;
   try{
-   const response=await fetch('/tiles',{method:'POST',headers:{'Content-Type':'application/json'},
+   const response=await fetch('tiles',{method:'POST',headers:{'Content-Type':'application/json'},
     body:JSON.stringify({token,...batch[0].settings,items:batch.map(job=>job.item)})});
    if(!response.ok)throw new Error('Thumbnail request failed ('+response.status+')');
    images=decodeThumbnails(await response.arrayBuffer(),batch.length);

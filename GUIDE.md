@@ -15,10 +15,37 @@ The runnable ZIP uses the same dependencies. Substitute `python Particle_Inspect
 
 Install the `cryosparc-tools` release matching your v5 server's minor version. For instance, a 5.1 server uses `python -m pip install 'cryosparc-tools~=5.1.0'`. Use an existing SDK session or add `--login` to sign in through the official CLI. An explicit `--instance-info PATH` or an existing `~/instance_info.json` supplies connection settings instead. Keep credentials out of the repository.
 
+### Choose jobs in the browser
+
+Launch without job IDs to start in the chooser. Use the command for your download.
+
+```sh
+# Source checkout
+python particle_inspector.py --open
+
+# Runnable ZIP
+python Particle_Inspector.zip --open
+```
+
+1. Search for a project by name or ID. If the list is unavailable, enter the ID directly.
+2. Enter job IDs, paste CryoSPARC job links or specify outputs such as `J12:particles`. Supply particles and aligned micrographs from the same project. You can add a separate denoising job or a particle metrics job.
+3. Enter the particle diameter in Å. Choose the starting coordinates and optionally limit the number of occupied micrographs. Leave the limit blank to review the full set. **Read-only in CryoSPARC** disables job creation while keeping local edits and downloads available. Launch with `--read-only` to enforce this for every review.
+4. Click **Check sources** to inspect completed jobs and compatible output counts. These counts cover the source outputs before any micrograph limit. Choose among matching outputs and click **Open review** to load the data.
+
+Use **Open review** in any CryoSPARC gallery to open the chooser in a new tab. The original gallery keeps its URL and decisions. To review the same particles independently, give the second review a different name. A new named review starts with a copy of the default review's saved decisions, if any. Subsequent edits stay separate.
+
+**Active reviews** lists the reviews on this server. **Resume** reopens a gallery. Closing a browser tab leaves its background workers running. Once edits are saved, use **Close** in this list to release a review for all tabs. A job launched directly stays available until the server stops. After a restart, reopen the same dataset and review name to restore saved decisions.
+
+### Open jobs directly
+
+Supply the project, particle job, aligned micrograph job and diameter to go straight to the gallery. Add `--choose` to prefill the chooser instead.
+
 ```sh
 python particle_inspector.py P1 J12:particles J3:exposures \
   --diameter 180 --denoised J4:exposures --preview-fields 32 --open
 ```
+
+From a direct launch, **Open review** starts a fresh form with the project preselected. You can switch projects. Enter new jobs, diameter and any micrograph limit for the new review. The initial job's overlays and image settings stay with it. A launch with `--read-only` keeps every review on that server read-only in CryoSPARC.
 
 Replace the IDs with completed jobs from one project. The exposure output must contain the aligned micrographs. Omit `--denoised` if you have no separate denoising job. You can supply job IDs alone and choose among compatible outputs in the terminal. Use `--project-dir` for a different local mount of the project. Otherwise the app can fetch missing project files via CryoSPARC.
 
@@ -37,12 +64,11 @@ Inspector follows the particle alignment back to a matching stack, including sel
 
 Run the app on the machine with access to the data. Omit `--open` there. On a private workstation, forward the default port with `ssh -N -L 18894:127.0.0.1:18894 user@host` and open [the local address](http://127.0.0.1:18894/). The app has no user login of its own. A loopback port can be reached by other accounts on the same host.
 
-On a shared server, use a private Unix socket. In the remote terminal, run the following with your input arguments.
+On a shared server, use a private Unix socket. Start the chooser in the remote terminal. To open a job directly, add the project, particle job, micrograph job and diameter as above.
 
 ```sh
 mkdir -p -m 700 "$HOME/.particle-inspector"
-python particle_inspector.py P1 J12:particles J3:exposures --diameter 180 \
-  --preview-fields 32 --socket "$HOME/.particle-inspector/review.sock" --port 18894
+python particle_inspector.py --socket "$HOME/.particle-inspector/review.sock" --port 18894
 ```
 
 From the client, run `ssh -N -L 127.0.0.1:18894:/home/user/.particle-inspector/review.sock user@host`, substituting the actual absolute socket path and account. The local port must match `--port`. Keep the server and tunnel open until you finish.

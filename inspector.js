@@ -166,7 +166,8 @@ async function api(path,payload,signal){
  const init=payload?postRequest(path,{...payload,token:data.token,revision}):{headers:{}};
  if(signal)init.signal=signal;
  if(data.binary)init.headers.Accept=inspectorWire.mime;
- const response=await fetch('/'+path,init);
+ // Relative requests keep images, scores and edits in this review's URL.
+ const response=await fetch(path,init);
  if(data.binary)return inspectorWire.read(response);
  const value=await response.json();
  if(!response.ok)throw new Error(value.error||'Request failed');
@@ -740,7 +741,7 @@ function plane(i){
  const cached=cache.get(key);
  if(cached)return cached;
  const img=new Image();
- img.src=offline?data.planes[kind][i]:'/field?'+new URLSearchParams({i,kind,lp:$('lp').value,contrast:$('contrast').value});
+ img.src=offline?data.planes[kind][i]:'field?'+new URLSearchParams({i,kind,lp:$('lp').value,contrast:$('contrast').value});
  const item=img.decode().then(()=>{
   if(cache.get(key)===item)cache.put(key,item,img.naturalWidth*img.naturalHeight*4);
   return img;
@@ -759,7 +760,7 @@ function thumbnailSpec(i,scale=+$('scale').value){
  if(centers[i]||alignment!==data.alignment){
   const [x,y]=position(i);params.set('x',x);params.set('y',y);item.push(x,y);
  }
- return {key:'/tile?'+params,settings,group:JSON.stringify(settings),item};
+ return {key:'tile?'+params,settings,group:JSON.stringify(settings),item};
 }
 function thumbnail(box,i,scale){
  const spec=thumbnailSpec(i,scale),marker=create('span',undefined,'pendingCrop');
@@ -1306,7 +1307,7 @@ function download(text,name,type){
  const a=create('a'),url=URL.createObjectURL(new Blob([text],{type}));a.href=url;a.download=name;a.click();setTimeout(()=>URL.revokeObjectURL(url),30000);
 }
 async function downloadStar(ids){
- const response=await fetch('/star',postRequest('star',{token:data.token,rows:ids}));
+ const response=await fetch('star',postRequest('star',{token:data.token,rows:ids}));
  if(!response.ok)throw new Error((await response.json()).error||'Could not export particles.');
  download(await response.blob(),data.starName+'_selected.star','text/plain');
 }
@@ -1620,6 +1621,8 @@ async function start(){
  data.fields.forEach((field,i)=>byField[field].push(i));
  $('examples').hidden=!Object.keys(data.presets||{}).length;
  $('dataset').textContent=data.name;$('dataset').title=data.name;
+ $('openReviews').hidden=!data.chooser;
+ if(data.chooser==='/choose')$('openReviews').href='/choose';
  $('mode').textContent=data.starName?'RELION · STAR':data.connected||data.livePreview?
    'CryoSPARC'+(data.limitedFields!=null?' · limited':'')+(data.livePreview?' · read only':''):'Local preview';
  $('saved').textContent=offline?'Browser session':'Saved';

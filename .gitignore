@@ -34,3 +34,4 @@ particle_review*.json
 particle_decisions*.csv
 *.html
 !inspector.html
+!inspector_chooser.html

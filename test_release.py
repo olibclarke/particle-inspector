@@ -15,6 +15,31 @@ import build_release
 
 
 # Exercise the actual CLI and app startup. Replace only the HTTP listener.
+CHOOSER_SMOKE = """
+import runpy
+from types import SimpleNamespace
+from unittest.mock import patch
+
+def inspect_chooser():
+    hub = http.app
+    assert hub.primary is None and hub.path == '/'
+    page = hub.page()
+    assert 'id="checkSource"' in page and 'function refreshProjects(' in page
+    assert '/* CLIENT */' not in page and '/* DATA */' not in page
+    with patch('cs_bridge.client') as client:
+        client.return_value = (client, 'v5.1')
+        client.find_projects.return_value = [SimpleNamespace(uid='P1', title='Example')]
+        result = hub.post('projects', dict(token=hub.token))
+        assert result == {'projects': [{'project': 'P1', 'title': 'Example'}]}
+
+with patch('http.server.ThreadingHTTPServer') as server:
+    http = server.return_value.__enter__.return_value
+    http.serve_forever.side_effect = inspect_chooser
+    runpy.run_path('app.zip', run_name='__main__')
+    http.serve_forever.assert_called_once()
+"""
+
+
 SMOKE = """
 from io import BytesIO
 from pathlib import Path
@@ -69,7 +94,7 @@ class ReleaseTests(unittest.TestCase):
                 clip.load()
                 poster.load()
 
-    def test_isolated_relion_launch(self):
+    def test_isolated_chooser_and_relion_launch(self):
         with TemporaryDirectory() as folder:
             root = Path(folder)
             archive = root / 'app.zip'
@@ -95,7 +120,9 @@ class ReleaseTests(unittest.TestCase):
 
             help_text = launch('app.zip', '--help')
             self.assertIn('--star', help_text)
+            self.assertIn('--choose', help_text)
             self.assertIn('Particle Inspector', help_text)
+            launch('-c', CHOOSER_SMOKE, '--instance-info', 'unused.json')
             launch('-c', SMOKE, '--star', 'picks.star', '--diameter', '80', '--no-precompute',
                    '--workers', '8')
 
