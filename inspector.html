@@ -54,8 +54,13 @@
   <div class="bar shelf" id="displays" hidden>
     <label>Tile <input type="range" id="size" min="76" max="228" step="4" value="128"></label>
     <label>Crop <input type="range" id="scale" min="0.8" max="3" step=".1" value="1.5"> <output id="width"></output></label>
-    <label>Contrast <input type="range" id="contrast" min=".4" max="2.5" step=".1" value="1"></label>
-    <label>Low-pass <select id="lp"></select></label><button id="resetview">Reset</button>
+    <div id="imageAdjustments" role="group" aria-labelledby="displayKind">
+      <strong id="displayKind"></strong>
+      <label>Contrast <input type="range" id="contrast" min=".4" max="2.5" step=".1" value="1"> <output id="contrastValue" for="contrast"></output></label>
+      <label>Low-pass <select id="lp"></select></label>
+    </div>
+    <label id="classOption" hidden><input type="checkbox" id="showClass2d" checked> 2D class</label>
+    <button id="resetview" title="Reset the current image's contrast and low-pass, shared tile and crop sizes, and class display">Reset</button>
   </div>
   <div class="bar shelf" id="filters" hidden>
     <label>Metric <select id="metric"></select></label>
@@ -121,8 +126,13 @@
   </div>
   <div id="viewport"><canvas id="field"></canvas><span id="fieldhint" hidden>Loading…</span></div>
   <div id="filename"></div>
-  <div class="bar" id="inspect"><div id="magnify"></div>
+  <div class="bar" id="inspect">
+    <div id="cropSide"><div id="magnify"></div><div id="cropCaption"></div></div>
+    <button id="class2d" hidden aria-haspopup="dialog">
+      <span id="classPreview"></span><span id="classCaption"></span>
+    </button>
     <div id="particleinfo"><div id="details"></div>
+      <div id="classProbability" hidden title="CryoSPARC posterior for the assigned 2D class"><span>Class posterior</span><b></b></div>
       <div id="centeredit" hidden><span id="centerhint"></span><button id="resetcenter" hidden>Reset center</button></div>
     </div>
   </div>
@@ -165,6 +175,24 @@
   <div class="space"></div><button id="undo">↶ Undo</button><button id="redo">↷ Redo</button>
 </footer>
 <dialog id="dialog" aria-labelledby="title"><div class="bar"><h2 id="title"></h2><div class="space"></div><button class="plain" id="close" aria-label="Close">×</button></div><div id="body"></div><div class="bar" id="actions"></div></dialog>
+<template id="jobControls">
+  <section id="jobEditor" aria-label="CryoSPARC External job">
+    <h3>CryoSPARC External job</h3>
+    <div class="seg" role="group" aria-label="Job outputs">
+      <button id="jobGroups">Reviewed groups</button>
+      <button id="jobSelected">Selected particles</button>
+    </div>
+    <div id="jobCounts"></div>
+    <div id="jobClasses" hidden></div>
+    <p id="jobNote"></p>
+    <div class="bar">
+      <label>Destination workspace <input id="jobWorkspace" placeholder="W1" autocomplete="off"></label>
+      <div class="space"></div><button id="previewJob" class="action">Preview job</button>
+    </div>
+    <div id="jobError" role="alert"></div>
+  </section>
+  <h3>Local files</h3>
+</template>
 <div id="toast" hidden role="alert"></div>
 <script type="application/json" id="data">/* DATA */</script>
 <script>/* MATH */</script>

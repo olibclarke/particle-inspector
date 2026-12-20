@@ -22,10 +22,16 @@ python particle_inspector.py P1 J12:particles J3:exposures \
 
 Replace the IDs with completed jobs from one project. The exposure output must contain the aligned micrographs. Omit `--denoised` if you have no separate denoising job. You can supply job IDs alone and choose among compatible outputs in the terminal. Use `--project-dir` for a different local mount of the project. Otherwise the app can fetch missing project files via CryoSPARC.
 
-- `--preview-fields N` keeps every source pick on the first N matching, occupied fields and disables publication. The app still reads particle metadata across the source. A full review loads additional available particle columns.
+- `--preview-fields N` limits the review and export to all picks on the first N matching, occupied fields. The app reads metadata across the particle output but loads fewer columns on startup. Add `--read-only` to prevent CryoSPARC job creation in limited or full reviews.
 - `--metrics J20:particles` joins scalar scores by particle UID. This can include scores calculated by a separate particle analysis job. Unmatched values remain blank.
 - `--alignment 2D` or `--alignment 3D` sets the starting coordinates. **Centers** lets you switch among available views. A shifted view subtracts that alignment's shift times its own pixel size from stored coordinates. Use **Raw coordinates** if the shifts were already incorporated. A manual edit takes priority until you reset it.
 - **Overlays** adds picks from another job on shared micrographs. Each comparison has its own visibility, color and coordinates. Dashed circles mark comparisons. Counts refer to shared fields, without matching individual picks. Only the primary particles enter scoring, edits and export. Repeat `--overlay J15:particles` with different jobs to preload comparisons.
+
+### Assigned 2D class
+
+Select a particle to see its assigned class average alongside the crop. Click the average to enlarge both images. **Display → 2D class** hides or restores the comparison. The class ID comes from CryoSPARC. The percentage is the reported posterior for the assigned class, when available. A single stored posterior cannot establish which class has the highest marginal probability.
+
+Inspector follows the particle alignment back to a matching stack, including selected classes with nonconsecutive IDs. If the source is ambiguous or the pose is missing, Inspector omits the comparison. The class appears at the same physical scale as the crop, with contrast inverted for dark particles. Its rotation uses the stored 2D pose. Its center is the stored position minus the 2D shift at the alignment pixel size. Changing the crop, coordinate mode or manual center keeps the two views registered. The reference image has no effect on scoring or decisions.
 
 ### Remote access
 
@@ -77,7 +83,7 @@ During a longer search, the gallery updates with up to 120 top hits so far, excl
 
 **Find similar** has two independent image selectors. **Similarity** uses denoised micrographs when available and otherwise uses originals. **Statistics** defaults to originals for all eight image measurements. Both use the same diameter and particle centers. Changing **Statistics** updates active plots, sorting and filters while keeping the NCC scores. Rerun **Find similar** after changing the similarity source, diameter, centers or examples.
 
-**Display** controls the viewing source, crop width, contrast and Gaussian low-pass. These settings leave scores and measurements unchanged.
+**Display** keeps separate contrast and Gaussian low-pass settings for **Original** and **Denoised** while the tab is open. Switch sources or hold Space in the gallery to compare. **Tile** and **Crop** stay linked. **Reset** restores the shared sizes and the active source’s contrast and low-pass. Display changes leave similarity scores and measurements unchanged.
 
 ## Measurements
 
@@ -118,9 +124,27 @@ The app autosaves decisions, classes, examples, scoring settings and manual cent
 
 - **Session JSON** backs up a review for the identical source rows. **Decisions CSV** lists all rows in input order with loaded metrics. Check **Include image measurements in CSV** to compute and include all eight image measurements, even if you have not run a search. Import long UIDs as text in spreadsheets. After center edits, `review_dx_A` and `review_dy_A` measure shifts from the launch coordinates, positive right and down. Stale similarity values are omitted.
 - **Selected STAR** writes the selected rows in input order with original metadata, coordinates, image references and optics. To export all accepted rows, clear filters, open **Accepted** and select all.
-- **CryoSPARC** publication requires the full source. Enter a workspace in **Export**, choose **Preview job**, check counts and then **Create job**. This creates one External job with accepted, rejected and undecided subsets plus any review classes. Publication checks the source again and verifies output rows. Check the workspace before retrying a failed export. Publication has been tested with simulated controllers only.
 
-Both particle subset formats preserve the source coordinates. Use the session or CSV for manual center edits. The app performs no re-extraction.
+Use the session or CSV for manual center edits. The app performs no re-extraction.
+
+### CryoSPARC External jobs
+
+Open **Export** and choose an output mode.
+
+- **Reviewed groups** partitions every loaded particle into accepted, rejected or undecided, regardless of filters. Named review classes are additional subsets of accepted particles.
+- **Selected particles** writes highlighted picks to `selected` in original row order, regardless of decision. For a plot range, click **Select matches** first. Merely filtering the gallery does not select the matching rows.
+
+Each particle output has a matching exposure output, such as `selected` and `micrographs_selected` or `accepted` and `micrographs_accepted`. Connect the matching pair downstream. Each referenced micrograph appears once per group in the order of the aligned input. A micrograph can belong to multiple groups. Empty groups have empty micrograph outputs.
+
+Inspector matches particles to exposures by `location/micrograph_uid`. It preserves the original image references and exposure metadata, including CTF and motion when available. If you supplied a separate denoised source, its matching denoised images are linked in the same output. No image files are copied.
+
+For either mode, a limited review excludes particles on all other micrographs, even from the undecided group. Enter the destination workspace, choose **Preview job**, then check the scope and counts. Only **Create job** writes to CryoSPARC. To prevent job creation, launch with `--read-only`.
+
+**Visual record.** The job log shows up to three micrographs with numbered markers beside their matching crops. Inspector samples up to four picks per panel from the exported selection or from each nonempty decision group. Review classes are already represented in accepted. The job tile shows a smaller copy.
+
+The images use the launch centers and a crop width of 1.5 times the launch diameter. The labels identify the micrograph UID, the source image type and the particle number in the review. Inspector uses denoised images when available and low-pass filters originals for display otherwise. A missing image or failed preview upload generates a log warning and leaves the exported data intact.
+
+Inspector checks the sources again, reloads any omitted particle metadata, matches the original rows by UID and verifies the outputs after creation. Stack references, original coordinates and other particle metadata pass through. If an export reports an error, check the workspace before retrying. Job creation has been tested with simulated controllers only.
 
 ## Troubleshooting
 
@@ -138,7 +162,7 @@ Run Python close to the micrographs. Reading full-size originals can take severa
 
 **CPU workers.** The server starts with **4 workers**. Choose **8 workers** beside **Find similar** or add `--workers 8` at launch if the machine has spare cores and memory. Changes take effect as batches finish and apply to every tab on that server until it stops. Switching preserves the current progress, existing descriptors and review decisions. Extra workers help most when preparing denoised images. Original micrographs have a separate limit of two simultaneous reads. Gallery requests take priority over queued descriptor reads.
 
-**Gallery.** Each request carries up to 16 thumbnails. Visible crops take priority. After scrolling settles, Inspector fetches up to two more rows in the direction of travel. Each tab keeps recent thumbnails (up to 96 MiB or 8,192 PNGs) and micrographs (up to 192 MiB or 96 decoded images). Reloading clears these caches. The server separately caches raw planes, filtered views and PNGs with a combined limit of 576 MiB, or 832 MiB for a limited CryoSPARC preview. These limits apply to cached image data only.
+**Gallery.** Each request carries up to 16 thumbnails. Visible crops take priority. After scrolling settles, Inspector fetches up to two more rows in the direction of travel. Each tab keeps recent thumbnails (up to 96 MiB or 8,192 PNGs) and micrographs (up to 192 MiB or 96 decoded images). Reloading clears these caches. The server caches raw planes, filtered views and PNGs with a combined limit of 576 MiB, or 832 MiB for limited or read-only CryoSPARC reviews. It reserves a separate cache of up to 64 MiB for class averages. These limits apply to cached image data only.
 
 **Transfers.** Large numeric columns, coordinates and similarity scores travel in binary. The browser sends edits by source row, so sorting and filtering do not change their meaning. A contiguous selection can use a single range. For scattered edits the browser can send a bitmap and a decision byte per changed particle. The server still writes a complete review atomically after each save. Session JSON and CSV exports retain their usual formats.
 

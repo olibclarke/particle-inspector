@@ -68,7 +68,7 @@ def source(args):
     while True:
         try:
             return open_connected(args.project, diameter=args.diameter, alignment=args.alignment,
-                                  preview_fields=args.preview_fields,
+                                  preview_fields=args.preview_fields, read_only=args.read_only,
                                   instance_info=info, project_dir=args.project_dir, **jobs)
         except cs.OutputChoice as exc:
             if not sys.stdin.isatty():
@@ -180,8 +180,25 @@ def validate(doc, src):
     return centers
 
 
+def selected_rows(selection, n):
+    """Decode the gallery bitset in source order, including undecided picks."""
+    size = (n + 7) // 8
+    if not isinstance(selection, str) or len(selection) != 4 * ((size + 2) // 3):
+        raise ValueError("Invalid particle selection size.")
+    try:
+        packed = base64.b64decode(selection, validate=True)
+    except ValueError:
+        raise ValueError("Invalid particle selection encoding.") from None
+    if len(packed) != size or (n % 8 and packed[-1] >> (n % 8)):
+        raise ValueError("Particle selection does not match this review.")
+    rows = np.flatnonzero(np.unpackbits(np.frombuffer(packed, np.uint8), bitorder='little', count=n))
+    if not len(rows):
+        raise ValueError("Select at least one particle in the gallery.")
+    return rows
+
+
 def publication_groups(doc, src):
-    """Build export subsets only when previewing or publishing a job."""
+    """Partition just the particles in this review, independent of gallery filters."""
     validate(doc, src)
     labels = np.asarray(doc['labels'])
     groups = dict(accepted=np.flatnonzero(labels > 0), rejected=np.flatnonzero(labels < 0),
@@ -467,6 +484,7 @@ class App:
                     xy=None if defer else np.round(s['xy'], 5).tolist(),
                     sources=s['sources'], connected=bool(s['publish']) and not offline,
                     livePreview=bool(s.get('endpoints')) and not s['publish'] and not offline,
+                    limitedFields=s.get('limited_fields'),
                     endpoints=s.get('endpoints', {}), keys=list(self.metrics), radial=list(ncc.METRICS),
                     low=[self.images.min_lowpass, self.images.max_lowpass], offline=offline,
                     initialKind=self.initial_kind, initialStats=self.initial_stats,
@@ -475,6 +493,7 @@ class App:
                     recenter=not offline, starName=s.get('star_name') if not offline else None,
                     alignment=s.get('alignment'), positionModes=list(s.get('positions', {})),
                     overlay=bool(s.get('overlay')) and not offline,
+                    class2D=bool(s.get('class2d')) and not offline,
                     initialOverlays=s.get('initial_overlays', []),
                     revision=0 if offline else self.rev, doc=None if offline or defer else self.doc,
                     token=None if offline else self.token)
@@ -620,6 +639,15 @@ class App:
             raise ValueError("Session changed. Reload this page.")
         if op == 'tiles':
             return self.images.tiles(body)
+        if op == 'class2d':
+            center = (body['x'], body['y']) if 'x' in body or 'y' in body else None
+            item, png = self.images.class_average(body['i'], body['scale'], center)
+            if item is None:
+                return dict(image=None, reason='No assigned class')
+            if png is None:
+                return dict(image=None, reason='The 2D class center is outside this crop.')
+            return dict(classId=item['class_id'], probability=item['probability'],
+                        endpoint=item['endpoint'], image='data:image/png;base64,' + base64.b64encode(png).decode())
         if op == 'bootstrap' and binary:
             return self.bootstrap()
         if op == 'measurements':
@@ -718,20 +746,34 @@ class App:
                 return reply
             if op not in ('prepare','publish') or not self.src['publish'] or not self.doc:
                 raise ValueError("Publication requires a saved CryoSPARC source.")
-            groups = publication_groups(self.doc, self.src)
             if op == 'prepare':
+                from inspector_bridge import field_groups
+                self.ticket = None
                 workspace = cs.ident(body.get('workspace'), 'W')
+                groups = ({'selected': selected_rows(body['selection'], len(self.src['uids']))}
+                          if 'selection' in body else publication_groups(self.doc, self.src))
                 counts = self.src['preview'](groups)
-                self.ticket = (secrets.token_hex(20), workspace, time.monotonic()+300)
-                return dict(workspace=workspace, counts=counts, ticket=self.ticket[0])
-            token, self.ticket = self.ticket, None
-            if not token or token[0] != body.get('ticket') or token[2] < time.monotonic():
+                fields = field_groups(self.src['fields'], groups)
+                micrographs = {name: len(indices) for name, indices in fields.items()}
+                # The selection lives only in the browser. Freeze exactly the rows
+                # previewed, even if the UI subsequently changes focus or filters.
+                self.ticket = dict(key=secrets.token_hex(20), workspace=workspace,
+                                   expires=time.monotonic()+300, groups=groups)
+                return dict(workspace=workspace, counts=counts, micrographs=micrographs,
+                            ticket=self.ticket['key'])
+            plan, self.ticket = self.ticket, None
+            if (not plan or plan['key'] != body.get('ticket') or plan['expires'] < time.monotonic()
+                    or 'selection' in body):
                 raise ValueError("Preview this export again.")
-            record = dict(workspace=token[1], revision=self.rev, review=self.doc,
+            groups = plan['groups']
+            record = dict(workspace=plan['workspace'], revision=self.rev, review=self.doc,
+                          limited_fields=self.src.get('limited_fields'),
                           endpoints=self.src['endpoints'], source=self.src['identity'])
+            if 'selected' in groups:
+                record['selected_uids'] = [self.src['uids'][i] for i in groups['selected']]
             log = self.directory / f'export-{time.time_ns()}.json'
             atomic_save(log, record)
-            job = self.src['publish'](token[1], groups)
+            job = self.src['publish'](plan['workspace'], groups)
             atomic_save(log, dict(record, job=job))
             return dict(job=job)
 
@@ -907,7 +949,8 @@ def main(argv=None):
     parser.add_argument('--review-name', help='Keep a separate saved review, initially copied from the default review.')
     parser.add_argument('--port', type=int, default=18894, help='Local browser port, including for SSH forwarding.')
     parser.add_argument('--socket', type=Path, help='Private Unix socket on the remote host, forwarded to --port.')
-    parser.add_argument('--preview-fields', type=int, help='Read only the first N matched, occupied micrographs. Disable publication.')
+    parser.add_argument('--preview-fields', type=int, help='Limit review and export to the first N matched, occupied micrographs.')
+    parser.add_argument('--read-only', action='store_true', help='Disable CryoSPARC job creation while allowing local review and downloads.')
     parser.add_argument('--open', action='store_true', help='Open the browser on this machine.')
     parser.add_argument('--offline', type=Path, help='Make a self-contained HTML file from a preview dataset.')
     args = parser.parse_args(argv)

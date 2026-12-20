@@ -11,6 +11,7 @@ import tempfile
 from threading import Lock
 from types import SimpleNamespace
 import warnings
+import weakref
 import numpy as np
 
 RAW = "micrograph_blob"
@@ -224,16 +225,49 @@ def _bin_raw(plane, factor):
     return out
 
 
+class ClassStack:
+    """Keep one project stack available for the review, even on an unmounted client."""
+
+    def __init__(self, project, override):
+        self.project, self.override = project, override
+        self._context, self._lock = contextlib.ExitStack(), Lock()
+        self._name = None
+        weakref.finalize(self, self._context.close)
+
+    def __call__(self, info):
+        # A remote class stack can contain hundreds of planes. Resolve it once,
+        # then mmap just the requested index. Never retain handles across reads.
+        with self._lock:
+            if self._name != info["file"]:
+                self._context.close()
+                self._name = None
+                with _source_lock:
+                    self._path = self._context.enter_context(
+                        local_file(self.project, info["file"], self.override))
+                self._name = info["file"]
+            try:
+                return _read_plane(self._path, info, info, 1, False)
+            except (OSError, EOFError):
+                # A future retry should be able to fetch the stack again.
+                self._context.close()
+                self._name = None
+                raise
+
+
 def load_plane(project, info, native, factor, override, denoised=False):
+    with contextlib.ExitStack() as stack:
+        with _source_lock:
+            path = stack.enter_context(local_file(project, info["file"], override))
+        return _read_plane(path, info, native, factor, denoised)
+
+
+def _read_plane(path, info, native, factor, denoised):
     import mrcfile
     h, w = native["native_shape"]
     bh, bw = h//factor, w//factor
     if not min(bh, bw):
         raise ValueError("Binning factor exceeds field dimensions")
-    with contextlib.ExitStack() as stack:
-        with _source_lock:
-            path = stack.enter_context(local_file(project, info["file"], override))
-        f = stack.enter_context(mrcfile.mmap(path, mode="r", permissive=True))
+    with mrcfile.mmap(path, mode="r", permissive=True) as f:
         plane, idx = f.data, info["idx"]
         if plane.ndim == 3 and idx < len(plane):
             plane = plane[idx]

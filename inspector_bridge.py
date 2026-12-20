@@ -273,6 +273,18 @@ class _ProjectFiles:
         return self._project.download_file(path, target)
 
 
+def _fingerprint_columns(digest, data, keys):
+    for key in sorted(keys):
+        x = np.asarray(data[key])
+        digest.update(str((key, x.dtype.str, x.shape)).encode())
+        if x.dtype.hasobject:
+            for start in range(0, len(x), 8192):
+                digest.update(repr(x[start:start+8192].tolist()).encode())
+        else:
+            digest.update(np.ascontiguousarray(x))
+    return digest
+
+
 def _snapshot(project, project_id, jobs, diameter, alignment, preview_fields=None):
     sources = _sources(project, jobs, alignment, preview_fields)
     try:
@@ -287,6 +299,7 @@ def _snapshot(project, project_id, jobs, diameter, alignment, preview_fields=Non
     digest = sha256(json.dumps([project_id, str(files.dir), endpoints, planes, diameter, alignment],
                                sort_keys=True).encode())
     if preview_fields is not None:
+        # Keep the original namespace so existing limited reviews reopen.
         digest.update(f"read-only preview:{preview_fields}".encode())
     data = sources["particles"].data
     ids = np.asarray(data["uid"], np.uint64)
@@ -295,54 +308,96 @@ def _snapshot(project, project_id, jobs, diameter, alignment, preview_fields=Non
         digest.update(np.ascontiguousarray(x))
     # A job re-run can keep UIDs and scalar metrics while changing stack
     # references, orientations or other vectors. Fingerprint those fields too.
-    for key in sorted(cs.columns(data) - scores.keys() - {"uid"}):
-        x = np.asarray(data[key])
-        digest.update(str((key, x.dtype.str, x.shape)).encode())
-        if x.dtype.hasobject:
-            for start in range(0, len(x), 8192):
-                digest.update(repr(x[start:start+8192].tolist()).encode())
-        else:
-            digest.update(np.ascontiguousarray(x))
+    _fingerprint_columns(digest, data, cs.columns(data) - scores.keys() - {"uid"})
     return SimpleNamespace(identity=digest.hexdigest(), sources=sources, endpoints=endpoints, files=files,
+                           limited_fields=len(images) if preview_fields is not None else None,
+                           revisions={name: _revision(src) for name, src in sources.items()},
                            planes=planes, images=images, fields=fields, xy=xy, scores=scores, ids=ids)
 
 
-def _optional_shifts(project, picks, slot):
-    """Return shifts in Å in the selected particle order, or omit an unusable slot."""
+def _revision(src):
+    """Detect reruns and changed output slots without loading omitted columns."""
+    model = getattr(src.job, "model", None)
+    if model is None:
+        model = getattr(src.job, "doc", None)
+    spec = src.job.outputs[src.group]
+    slots = sorted((r.name, str(r.dtype), str(getattr(r, "versions", None)),
+                    str(getattr(r, "metafiles", None))) for r in (*spec.slots, *spec.results))
+    return (getattr(model, "completed_at", None), getattr(model, "completed_count", None),
+            spec.num_items, slots)
+
+
+def _complete_subset(project, snap, alignment_keys, alignment_digest):
+    """Restore every original particle slot, restricted to the reviewed UID order."""
+    subset = snap.sources["particles"]
+    full = _particles(project, subset.endpoint, "particles", ["location"])
+    changed = "Particle source changed during review. Reopen the dataset before publishing."
+    if (full.endpoint != subset.endpoint or full.job.status != "completed"
+            or _revision(full) != snap.revisions["particles"]):
+        raise ValueError(changed)
+    # load_output reads whole slots. Discard all unreviewed rows before
+    # preparing an External job, even if the full result has a different order.
+    rows, matched = _match_rows(full.data, snap.ids)
+    if not matched.all():
+        raise ValueError(changed)
+    full.data = full.data.take(rows)
+    fields = cs.columns(full.data)
+    if (not (cs.columns(subset.data) | alignment_keys) <= fields
+            or _fingerprint_columns(sha256(), full.data, alignment_keys).digest() != alignment_digest):
+        raise ValueError(changed)
+    for key in cs.columns(subset.data):
+        if not _equal(np.asarray(subset.data[key]), np.asarray(full.data[key])):
+            raise ValueError(changed)
+    snap.sources["particles"] = full
+
+
+def _alignment_data(project, picks, slot, *, classes=False):
+    """Use one UID join for the optional coordinate view and its class assignments."""
     data, rows = picks.data, slice(None)
     shift_key, scale_key = slot + "/shift", slot + "/psize_A"
     if not {shift_key, scale_key} <= cs.columns(data):
         # Quick previews deliberately omit unused slots from the snapshot.
-        # Additional metadata must never enter the review or publication hash.
+        # Keep optional views out of the review identity, but check them on export.
         spec = picks.job.outputs[picks.group]
         if not any(s.name == slot for s in (*spec.slots, *spec.results)):
-            return None
+            return {}
         try:
             other = cs.source(project, picks.endpoint, "particle", [slot])
         except Exception:
             # A broken optional passthrough must not block the launch mode.
-            return None
+            return {}
         if (other.job.status != "completed" or not len(other.data["uid"])
                 or not {shift_key, scale_key} <= cs.columns(other.data)):
-            return None
+            return {}
         target = np.asarray(data["uid"], np.uint64)
         data = other.data
         if not np.array_equal(target, np.asarray(data["uid"], np.uint64)):
             rows, matched = _match_rows(data, target)
             if not matched.all():
-                return None
+                return {}
+    keys = {shift_key, scale_key}
+    if classes:
+        keys.update({slot + "/" + k for k in ("pose", "class", "class_posterior")} & cs.columns(data))
+    return {key: np.asarray(data[key])[rows] for key in keys
+            if np.shape(data[key])[:1] == (len(data["uid"]),)}
+
+
+def _shifts(data, slot, n):
+    """Convert validated shifts to Å in particle order."""
+    shift_key, scale_key = slot + "/shift", slot + "/psize_A"
+    if not {shift_key, scale_key} <= data.keys():
+        return None
     shift, scale = np.asarray(data[shift_key]), np.asarray(data[scale_key])
-    n = len(data["uid"])
     if (shift.shape != (n, 2) or scale.shape != (n,)
             or shift.dtype.kind not in "iuf" or scale.dtype.kind not in "iuf"):
         return None
-    shift, scale = shift[rows].astype(float, copy=False), scale[rows].astype(float, copy=False)
+    shift, scale = shift.astype(float, copy=False), scale.astype(float, copy=False)
     if not (np.isfinite(shift).all() and np.isfinite(scale).all() and (scale > 0).all()):
         return None
     return shift * scale[:, None]
 
 
-def _positions(project, picks, planes, fields, launch=None, xy=None):
+def _positions(project, picks, planes, fields, launch=None, xy=None, alignments=None):
     """Express all complete coordinate modes on the fixed launch image grids."""
     shape = np.array([raw["native_shape"][::-1] for raw, _, _ in planes])[fields]
     pixel = np.array([raw["native_psize_A"] for raw, _, _ in planes])[fields, None]
@@ -359,7 +414,9 @@ def _positions(project, picks, planes, fields, launch=None, xy=None):
             continue
         centers = stored
         if mode != "stored":
-            shifts = _optional_shifts(project, picks, "alignments" + mode)
+            slot = "alignments" + mode
+            data = alignments[mode] if alignments is not None else _alignment_data(project, picks, slot)
+            shifts = _shifts(data, slot, len(fields))
             if shifts is None:
                 continue
             centers = stored - shifts / pixel
@@ -403,23 +460,31 @@ def _overlay(project, job, planes, root, *, arrays=False):
                 positions={mode: xy.tolist() for mode, xy in positions.items()})
 
 
+def _rows(name, requested, n):
+    # NumPy promotes mixed lists such as [False, 2] to integer indices.
+    if isinstance(requested, (list, tuple)) and any(isinstance(v, (bool, np.bool_)) for v in requested):
+        raise ValueError(f"{name} must contain integer row indices.")
+    rows = np.asarray(requested)
+    if (rows.ndim != 1 or (rows.size and (rows.dtype.kind not in "iu" or rows[0] < 0 or
+            rows[-1] >= n or np.any(rows[1:] <= rows[:-1])))):
+        raise ValueError(f"{name} must contain unique source rows in increasing order.")
+    return rows.astype(np.intp, copy=True)
+
+
 def _groups(groups, n):
+    if isinstance(groups, dict) and groups.keys() == {"selected"}:
+        rows = _rows("selected", groups["selected"], n)
+        if not len(rows):
+            raise ValueError("Select at least one particle to export.")
+        return {"selected": rows}
     if not isinstance(groups, dict) or not set(PRIMARY) <= groups.keys():
-        raise ValueError("Provide accepted, rejected and undecided row indices.")
+        raise ValueError("Provide either selected rows or accepted, rejected and undecided rows.")
     state = np.zeros(n, np.uint8)
     result = {}
     for name in (*PRIMARY, *(k for k in groups if k not in PRIMARY)):
         if name not in PRIMARY and (not isinstance(name, str) or not re.fullmatch(r"class_[A-Za-z0-9_]+", name)):
             raise ValueError("Use class_ followed by a name containing letters, digits or underscores.")
-        requested = groups[name]
-        # NumPy promotes mixed lists such as [False, 2] to integer indices.
-        if isinstance(requested, (list, tuple)) and any(isinstance(v, (bool, np.bool_)) for v in requested):
-            raise ValueError(f"{name} must contain integer row indices.")
-        rows = np.asarray(requested)
-        if (rows.ndim != 1 or (rows.size and (rows.dtype.kind not in "iu" or rows[0] < 0 or
-                rows[-1] >= n or np.any(rows[1:] <= rows[:-1])))):
-            raise ValueError(f"{name} must contain unique source rows in increasing order.")
-        result[name] = rows = rows.astype(np.intp, copy=True)
+        result[name] = rows = _rows(name, groups[name], n)
         if name in PRIMARY:
             if state[rows].any():
                 raise ValueError("Accepted, rejected and undecided groups overlap.")
@@ -441,6 +506,73 @@ def _slots(src, names):
     return [dict(name=k, dtype=types[k]) for k in sorted(names)]
 
 
+def _checked_prefixes(src, data):
+    prefixes = set(data.prefixes())
+    populated = {r.name for r in src.job.outputs[src.group].results
+                 if getattr(r, "num_items", None) is None or np.any(r.num_items)}
+    if not populated <= prefixes:
+        raise ValueError(f"Missing {src.job.outputs[src.group].type} slots from {src.endpoint}. "
+                         "Reopen the dataset before publishing.")
+    return prefixes
+
+
+def field_groups(fields, groups):
+    """One row per occupied exposure in each output, in aligned source order."""
+    # _index assigns compact field indices in aligned exposure order.
+    return {name: np.unique(fields[rows]) for name, rows in groups.items()}
+
+
+def _exposure_plan(snap, groups):
+    """Prepare matching exposure outputs without opening any image stacks."""
+    raw = snap.sources["micrographs"]
+    den = snap.sources.get("denoised")
+    separate = den is not None and den.endpoint != raw.endpoint
+    # Resolve all original exposure slots only on export. Some controllers
+    # return a different row order when loading extra slots.
+    full = raw.job.load_output(raw.group)
+    prefixes = _checked_prefixes(raw, full)
+    ids = np.asarray(full["uid"])
+    if (ids.ndim != 1 or not ids.size or ids.dtype.kind not in "iu" or np.any(ids < 0)
+            or np.unique(ids).size != len(ids)):
+        raise ValueError(f"Invalid or duplicate micrograph UIDs in {raw.endpoint}.")
+    uids = np.array([int(image["uid"]) for image in snap.images], dtype=np.uint64)
+    if not np.array_equal(uids[snap.fields], _micrograph_uids(snap.sources["particles"])):
+        raise ValueError("Particle and micrograph UIDs disagree. Reopen the review before exporting.")
+    indices, found = _match_rows(full, uids)
+    if not found.all():
+        raise ValueError(f"Missing reviewed micrographs in {raw.endpoint}.")
+    # Stay on the compact field grid. Source rows and denoised rows can
+    # both have gaps, even when all three datasets contain the same UIDs.
+    original = full.take(indices)
+    original_keys = cs.columns(original)
+    raw_rows = np.array([raw.rows[image["uid"]] for image in snap.images], dtype=np.intp)
+    for key in cs.columns(raw.data):
+        if key not in original_keys or not _equal(np.asarray(raw.data[key])[raw_rows], original[key]):
+            raise ValueError(f"Exposure metadata changed in {raw.endpoint}. Reopen the dataset before publishing.")
+
+    # Pass through CTF, motion, masks, non-dose-weighted references and all
+    # other original metadata by UID. Write exactly one complete blob slot.
+    if separate:
+        prefixes.discard(cs.DENOISED)
+        den_rows = np.array([den.rows[image["uid"]] for image in snap.images], dtype=np.intp)
+        payload = den.data.filter_prefixes([cs.DENOISED], copy=True).take(den_rows)
+        if not np.array_equal(payload["uid"], uids):
+            raise ValueError("Denoised micrograph UIDs changed. Reopen the review before exporting.")
+        slots = _slots(den, [cs.DENOISED])
+    else:
+        payload = original.filter_prefixes([cs.RAW], copy=True)
+        slots = _slots(raw, [cs.RAW])
+    expected = {k: original[k] for k in original_keys if k.partition("/")[0] in prefixes}
+    expected.update({k: payload[k] for k in cs.columns(payload)})
+    rows = {"micrographs_" + name: fields for name, fields in field_groups(snap.fields, groups).items()}
+    return SimpleNamespace(rows=rows, inputs=_slots(raw, prefixes), slots=slots,
+                           payload=payload, expected=expected)
+
+
+def _equal(a, b):
+    return a.dtype == b.dtype and np.array_equal(a, b, equal_nan=a.dtype.kind in "fc")
+
+
 def _verify(saved, source, groups):
     if saved.status != "completed":
         raise RuntimeError(f"Job status is {saved.status}.")
@@ -455,56 +587,82 @@ def _verify(saved, source, groups):
         for key in cs.columns(source):
             a = np.asarray(source[key])[rows]
             b = np.asarray(actual[key])
-            if a.dtype != b.dtype or not np.array_equal(a, b, equal_nan=a.dtype.kind in "fc"):
+            if not _equal(a, b):
                 raise RuntimeError(f"{name} has incorrect values or order in {key}.")
 
 
-def _publish(project, workspace, snap, groups):
+def _scope(count):
+    return "" if count is None else f" · Subset · {count:,} micrograph{'s' if count != 1 else ''}"
+
+
+def _publish(project, workspace, snap, groups, *, read, diameter, alignment):
     sources = snap.sources
     picks = sources["particles"]
     raw = sources["micrographs"]
     den = sources.get("denoised")
     data = picks.data
-    inputs = {"particles": ("particle", _slots(picks, data.prefixes())),
-              "micrographs": ("exposure", [cs.RAW])}
-    if den:
-        slot = _slots(den, [cs.DENOISED])
-        if den.endpoint == raw.endpoint:
-            inputs["micrographs"][1].extend(slot)
-        else:
-            inputs["denoised"] = ("exposure", slot)
+    prefixes = _checked_prefixes(picks, data)
+    exposures = _exposure_plan(snap, groups)
+    inputs = {"particles": ("particle", _slots(picks, prefixes)),
+              "micrographs": ("exposure", exposures.inputs)}
+    if den and den.endpoint != raw.endpoint:
+        inputs["denoised"] = ("exposure", exposures.slots)
     if "metrics" in sources and sources["metrics"].endpoint != picks.endpoint:
         donor = sources["metrics"]
         inputs["metrics"] = ("particle", _slots(donor, donor.data.prefixes()))
     # Write the original location slot only. The remaining particle metadata,
     # including any stack references, pass through by particle UID.
     locations = data.filter_prefixes(["location"], copy=True)
-    job = project.create_external_job(workspace_uid=workspace, title=f"Particle Inspector · {picks.endpoint}")
+    title = f"Particle Inspector · {picks.endpoint}{_scope(snap.limited_fields)}"
+    if "selected" in groups:
+        title += " · Selected only"
+    job = project.create_external_job(workspace_uid=workspace, title=title)
     try:
+        # Declare the connections and the UID passthrough while the External
+        # job is still being built. Only write datasets once it is running.
+        for name, (kind, slots) in inputs.items():
+            src = sources[name]
+            job.add_input(type=kind, name=name, min=1, max=1, slots=slots)
+            if job.connect(target_input=name, source_job_uid=src.job.uid, source_output=src.group) is False:
+                raise RuntimeError(f"Could not connect {src.endpoint}.")
+        for name in groups:
+            job.add_output(type="particle", name=name, slots=["location"], passthrough="particles")
+            job.add_output(type="exposure", name="micrographs_" + name, slots=exposures.slots,
+                           passthrough="micrographs")
         with job.run():
             try:
-                for name, (kind, slots) in inputs.items():
-                    src = sources[name]
-                    job.add_input(type=kind, name=name, min=1, max=1, slots=slots)
-                    if job.connect(target_input=name, source_job_uid=src.job.uid, source_output=src.group) is False:
-                        raise RuntimeError(f"Could not connect {src.endpoint}.")
-                job.log(f"Particle Inspector · {snap.identity} · {json.dumps(snap.endpoints)}")
-                for name in groups:
-                    job.add_output(type="particle", name=name, slots=["location"], passthrough="particles")
+                job.log(f"{title} · {snap.identity} · {json.dumps(snap.endpoints)}")
                 for name, rows in groups.items():
+                    mic_name = "micrographs_" + name
+                    fields = exposures.rows[mic_name]
                     job.save_output(name, locations.take(rows))
-                    job.log(f"{name} · {len(rows):,} of {len(snap.ids):,} input particles")
+                    job.save_output(mic_name, exposures.payload.take(fields))
+                    job.log(f"{name} · {len(rows):,} of {len(snap.ids):,} reviewed particles · "
+                            f"{mic_name} · {len(fields):,} micrographs")
+                # The record is illustrative. An unavailable plane or plot service
+                # must not invalidate saved output groups or skip verification.
+                try:
+                    from inspector_log import log_examples
+                    log_examples(job, snap, groups, exposures.rows, read, diameter, alignment)
+                except Exception as exc:
+                    try:
+                        job.log(f"Visual record unavailable ({type(exc).__name__}).")
+                    except Exception:
+                        pass
             except KeyboardInterrupt:
                 raise RuntimeError("Curation export interrupted.") from None
-        _verify(project.find_job(job.uid), data, groups)
+        saved = project.find_job(job.uid)
+        _verify(saved, data, groups)
+        _verify(saved, exposures.expected, exposures.rows)
     except Exception as exc:
         raise RuntimeError(f"Export created {job.uid} but could not verify completion. Check this job before retrying. {exc}") from exc
     return job.uid
 
 
 def open_connected(project, particles, micrographs, diameter, denoised=None, alignment=None,
-                   instance_info=None, project_dir=None, metrics=None, preview_fields=None):
-    """Open a metadata index. Limiting the field count disables publication."""
+                   instance_info=None, project_dir=None, metrics=None, preview_fields=None,
+                   read_only=False):
+    """Open a full or limited review. Only an explicit export creates a job."""
     if preview_fields is not None and (type(preview_fields) is not int or preview_fields <= 0):
         raise ValueError("Preview field count must be a positive integer.")
     project_id = cs.ident(project, "P")
@@ -523,9 +681,28 @@ def open_connected(project, particles, micrographs, diameter, denoised=None, ali
     override = Path(project_dir) if project_dir else None
     # Keep the read closures independent of the full CryoSPARC datasets in snap.sources.
     files, planes, identity, n = snap.files, snap.planes, snap.identity, len(snap.ids)
+    revisions = snap.revisions
     views = ["raw", "denoised"] if "denoised" in snap.sources else ["raw"]
     mode = alignment or "stored"
-    positions = _positions(controller, snap.sources["particles"], planes, snap.fields, mode, snap.xy)
+    from inspector_class2d import resolve
+    picks = snap.sources["particles"]
+    alignments = {"2D": _alignment_data(controller, picks, "alignments2D", classes=True)}
+    if mode != "3D":
+        alignments["3D"] = _alignment_data(controller, picks, "alignments3D")
+    positions = _positions(controller, picks, planes, snap.fields, mode, snap.xy, alignments)
+    assigned = resolve(controller, picks, alignments["2D"])
+    if preview_fields is not None and not read_only:
+        extra = {k: v for slot in alignments.values() for k, v in slot.items()}
+        alignment_keys = set(extra)
+        alignment_digest = _fingerprint_columns(sha256(), extra, alignment_keys).digest()
+    # A single edge pick may disable the global stored-centers view. Retain
+    # the original origin in that case so other picks remain comparable.
+    origins = positions.get("stored")
+    if assigned and origins is None and "2D" not in positions:
+        frac = np.column_stack([picks.data["location/center_" + k + "_frac"] for k in "xy"])
+        shape = np.array([raw["native_shape"][::-1] for raw, _, _ in planes])[snap.fields]
+        factor = np.array([f for _, _, f in planes])[snap.fields, None]
+        origins = (frac * shape + .5) / factor - .5
 
     def overlay(value, *, arrays=False):
         job = endpoint(value, project_id, server)
@@ -549,19 +726,20 @@ def open_connected(project, particles, micrographs, diameter, denoised=None, ali
         checked = _groups(groups, n)
         workspace = cs.ident(workspace, "W")
         controller.find_workspace(workspace)
-        current = _snapshot(controller, project_id, jobs, diameter, alignment)
-        if current.identity != identity:
+        current = _snapshot(controller, project_id, jobs, diameter, alignment, preview_fields)
+        if current.identity != identity or current.revisions != revisions:
             raise ValueError("Sources changed during review. Reopen the dataset before publishing.")
-        return _publish(controller, workspace, current, checked)
+        if preview_fields is not None:
+            _complete_subset(controller, current, alignment_keys, alignment_digest)
+        return _publish(controller, workspace, current, checked, read=read, diameter=diameter, alignment=mode)
 
-    name = f"{project_id}/{snap.endpoints['particles']}"
-    if preview_fields is not None:
-        count = len(snap.images)
-        name += f" · Preview only · {count:,} micrograph{'s' if count != 1 else ''}"
-    return dict(name=name, identity=identity,
+    name = f"{project_id}/{snap.endpoints['particles']}{_scope(snap.limited_fields)}"
+    return dict(name=name, identity=identity, limited_fields=snap.limited_fields,
                 diameter=diameter, images=snap.images, uids=[str(int(u)) for u in snap.ids],
                 fields=snap.fields, xy=snap.xy, metrics=snap.scores, sources=views,
                 alignment=mode, positions=positions, overlay=overlay,
+                class2d=assigned, class_origins=origins,
+                read_class=cs.ClassStack(files, override) if assigned else None,
                 overlay_arrays=lambda value: overlay(value, arrays=True),
                 endpoints=snap.endpoints, read=read, preview=preview,
-                publish=publish if preview_fields is None else None)
+                publish=None if read_only else publish)

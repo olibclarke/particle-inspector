@@ -1,4 +1,5 @@
 """In-process HTTP and session tests. No sockets, account or CryoSPARC writes."""
+import base64
 from contextlib import redirect_stdout
 from http.client import HTTPResponse
 from io import BytesIO, StringIO
@@ -141,6 +142,66 @@ class AppTests(unittest.TestCase):
         self.post('save', doc=self.doc)
         self.post('prepare', status=400, workspace='W1')
         self.src['publish'].assert_not_called()
+
+    def test_assigned_class_request_includes_only_safe_metadata(self):
+        self.assertFalse(self.app.metadata()['class2D'])
+        info = dict(file='private/path/stack.mrc', idx=7, native_shape=[64, 64], native_psize_A=2.)
+        plane = np.random.default_rng(3).normal(size=(64, 64)).astype('f')
+        self.src.update(class2d=lambda i: dict(class_id=7, probability=.875, info=info, pose=.4,
+                                               shift_A=(2., 4.), endpoint='J7:class_averages') if i == 0 else None,
+                        class_origins=self.src['xy'], read_class=Mock(return_value=plane))
+        self.assertTrue(self.app.metadata()['class2D'])
+        self.assertFalse(self.app.metadata(offline=True)['class2D'])
+        for args in (dict(i=-1), dict(i=6), dict(i=False), dict(x=12), dict(x=-100, y=0),
+                     dict(scale=True), dict(scale=0), dict(scale=3.01)):
+            self.post('class2d', status=400, **(dict(i=0, scale=1.5) | args))
+        self.assertIsNone(self.post('class2d', i=1, scale=1.5)['image'])
+        self.assertIsNone(self.post('class2d', i=0, scale=1.5, x=180, y=120)['image'])
+        self.src['read_class'].assert_not_called()
+        result = self.post('class2d', i=0, scale=1.5)
+        with Image.open(BytesIO(base64.b64decode(result.pop('image').split(',')[1]))) as im:
+            self.assertEqual(im.size, (256, 256))
+        self.assertEqual(result, dict(classId=7, probability=.875, endpoint='J7:class_averages'))
+        self.assertIsNone(self.app.doc)
+        self.assertEqual(self.app.rev, 0)
+
+    def test_selection_ticket_preserves_original_rows_and_unreviewed_choices(self):
+        self.src['limited_fields'] = 3
+        self.assertTrue(self.app.metadata()['connected'])
+        self.assertEqual(self.app.metadata()['limitedFields'], 3)
+        self.post('save', doc=self.doc)
+        # Rows 1, 4 and 5 have different review decisions and nonsequential UIDs.
+        selection = base64.b64encode(bytes([0b110010])).decode()
+        plan = self.post('prepare', workspace='W3', selection=selection)
+        self.assertEqual(plan['counts'], {'selected': 3})
+        self.assertEqual(plan['micrographs'], {'selected': 2})
+        self.src['publish'].assert_not_called()
+        self.post('publish', ticket=plan['ticket'])
+        workspace, groups = self.src['publish'].call_args.args
+        self.assertEqual(workspace, 'W3')
+        self.assertEqual(set(groups), {'selected'})
+        np.testing.assert_array_equal(groups['selected'], [1, 4, 5])
+        record = json.loads(next(self.app.directory.glob('export-*.json')).read_text())
+        self.assertEqual(record['selected_uids'], [self.src['uids'][i] for i in [1, 4, 5]])
+        self.assertEqual(self.doc, self.app.doc)
+        self.post('publish', status=400, ticket=plan['ticket'])
+        self.src['publish'].assert_called_once()
+
+    def test_selection_preview_rejects_wrong_sizes_padding_and_changes(self):
+        self.post('save', doc=self.doc)
+        for bad in [None, [], 0, '', '!!!?', 'AA==', '/w==', 'AQA=', 'AAAA', 'AAAAAA==']:
+            self.post('prepare', workspace='W3', selection=bad, status=400)
+        first = self.post('prepare', workspace='W3', selection='AQ==')
+        second = self.post('prepare', workspace='W3', selection='Ag==')
+        self.post('publish', ticket=first['ticket'], status=400)
+        self.post('publish', ticket=second['ticket'], selection='AQ==', status=400)
+        self.src['publish'].assert_not_called()
+        chosen = [0, 7, 8, 63, 1234, 100027]
+        mask = np.zeros(100028, np.uint8)
+        mask[chosen] = 1
+        packed = base64.b64encode(np.packbits(mask, bitorder='little')).decode()
+        self.assertEqual(len(packed), 16672)
+        np.testing.assert_array_equal(pc.selected_rows(packed, len(mask)), chosen)
 
     def wait_prepared(self, *, statistics=True):
         worker = self.app.preparation
@@ -631,6 +692,8 @@ class AppTests(unittest.TestCase):
         plan = self.post('prepare', workspace='w8')
         self.assertEqual(plan['counts'], dict(accepted=4, rejected=1, undecided=1,
                                               class_full=2, class_empty=1))
+        self.assertEqual(plan['micrographs'], dict(accepted=2, rejected=1, undecided=1,
+                                                   class_full=2, class_empty=1))
         self.src['publish'].assert_not_called()
         result = self.post('publish', ticket=plan['ticket'], workspace='W1')
         self.assertEqual(result, {'job': 'J4'})
@@ -655,7 +718,10 @@ class AppTests(unittest.TestCase):
         ticket = self.post('prepare', workspace='W9')['ticket']
         self.post('save', doc=dict(self.doc, labels=[0]*6))
         self.post('publish', status=400, ticket=ticket)
-        counts = self.post('prepare', workspace='W9')['counts']
+        plan = self.post('prepare', workspace='W9')
+        counts = plan['counts']
+        self.assertEqual(plan['micrographs'], dict(accepted=0, rejected=0, undecided=3,
+                                                   class_full=0, class_empty=0))
         self.assertEqual(counts, dict(accepted=0, rejected=0, undecided=6,
                                       class_full=0, class_empty=0))
         self.src['publish'].assert_not_called()

@@ -1,5 +1,6 @@
 """Exercise Live Picker + Inspector offline, using real temporary MRC micrographs."""
 from contextlib import nullcontext
+from io import BytesIO
 import json
 from pathlib import Path
 import tempfile
@@ -9,10 +10,16 @@ from unittest.mock import Mock, call, patch
 
 import mrcfile
 import numpy as np
+from PIL import Image
 
 import cs_bridge as cs
+import inspector_log
 import particle_inspector as pc
-from inspector_bridge import open_connected, endpoint
+from inspector_bridge import open_connected, endpoint, field_groups
+
+
+def slot_names(slots):
+    return {s if isinstance(s, str) else s["name"] for s in slots}
 
 
 class Table(dict):
@@ -38,7 +45,8 @@ class Job:
 
     def add(self, name, data):
         self.data[name] = data
-        slots = [Obj(name=k, dtype=k if k != "image_stats" else "ml_properties") for k in data.prefixes()]
+        types = {"image_stats": "ml_properties", cs.DENOISED: cs.RAW}
+        slots = [Obj(name=k, dtype=types.get(k, k)) for k in data.prefixes()]
         kind = "exposure" if cs.RAW in data.prefixes() else "particle"
         self.outputs[name] = Obj(type=kind, slots=[], results=slots, num_items=len(data["uid"]))
 
@@ -101,17 +109,58 @@ class InspectorBridgeTests(unittest.TestCase):
                            class_empty=np.array([2]))
 
     def save(self, name, table):
-        self.assertEqual(table.prefixes(), {"location"})
-        index = {uid: i for i, uid in enumerate(self.picks["uid"])}
-        merged = self.picks.take(np.array([index[uid] for uid in table["uid"]], np.intp))
+        """Model CryoSPARC passthrough by UID, using only declared input slots."""
+        output = {c.kwargs["name"]: c.kwargs for c in self.external.add_output.call_args_list}[name]
+        exposure = name.startswith("micrographs_")
+        self.assertEqual(output["type"], "exposure" if exposure else "particle")
+        self.assertEqual(output["passthrough"], "micrographs" if exposure else "particles")
+        self.assertEqual(slot_names(output["slots"]), table.prefixes())
+        if exposure:
+            inputs = {c.kwargs["name"] for c in self.external.add_input.call_args_list}
+            plane = cs.DENOISED if "denoised" in inputs else cs.RAW
+            self.assertEqual(output["slots"], [dict(name=plane, dtype=cs.RAW)])
+        else:
+            self.assertEqual(table.prefixes(), {"location"})
+        parent = output["passthrough"]
+        source = {c.kwargs["target_input"]: c.kwargs for c in self.external.connect.call_args_list}[parent]
+        slots = {c.kwargs["name"]: c.kwargs["slots"] for c in self.external.add_input.call_args_list}[parent]
+        data = self.jobs[source["source_job_uid"]].data[source["source_output"]]
+        index = {uid: i for i, uid in enumerate(data["uid"])}
+        rows = np.array([index[uid] for uid in table["uid"]], np.intp)
+        # Overriding a slot replaces it entirely, even if a column is omitted.
+        merged = data.take(rows).filter_prefixes(slot_names(slots) - table.prefixes())
         merged.update(table)
         if "J5" not in self.jobs:
             self.jobs["J5"] = Job("J5", name, merged)
         else:
             self.jobs["J5"].add(name, merged)
 
+    def assert_micrographs(self, group, rows, *, den_rows=None):
+        """Check every raw column plus any separately linked denoised plane."""
+        name = "micrographs_" + group
+        saved = self.jobs["J5"].data[name]
+        expected = self.jobs["J1"].data["exposures"].take(rows)
+        if den_rows is not None:
+            den = self.jobs["J3"].data["cleans"].take(den_rows)
+            np.testing.assert_array_equal(den["uid"], expected["uid"])
+            expected.update({k: v for k, v in den.items() if k.startswith(cs.DENOISED + "/")})
+        self.assertEqual(set(saved), set(expected))
+        for key, values in expected.items():
+            self.assertEqual(saved[key].dtype, values.dtype, key)
+            np.testing.assert_array_equal(saved[key], values, err_msg=f"{name}/{key}")
+        linked = self.jobs["J5"].data[group]["location/micrograph_uid"]
+        np.testing.assert_array_equal(np.sort(saved["uid"]), np.unique(linked))
+
     def open(self, **kwargs):
         return open_connected("p1", "j2", "J1:exposures", 240., **kwargs)
+
+    def write_stacks(self):
+        raw = np.arange(2*400*500, dtype=np.float32).reshape(2, 400, 500)
+        den = np.arange(2*200*250, dtype=np.float32).reshape(2, 200, 250)
+        for name, stack in (("raw", raw), ("den", den)):
+            with mrcfile.new(self.root / (name + ".mrcs"), data=stack):
+                pass
+        return raw, den
 
     def test_url_parsing_login_and_choices(self):
         auth = cs.Login("https://host:39000", "person@example.invalid")
@@ -140,11 +189,7 @@ class InspectorBridgeTests(unittest.TestCase):
         np.testing.assert_allclose(source["metrics"]["defocus_A"], [12700, 15500, 12700, 15500])
         self.assertEqual(source["identity"], self.open(denoised="J3:cleans", metrics="J4")["identity"])
         self.assertNotEqual(source["identity"], self.open()["identity"])
-        raw = np.arange(2*400*500, dtype=np.float32).reshape(2, 400, 500)
-        den = np.arange(2*200*250, dtype=np.float32).reshape(2, 200, 250)
-        for name, stack in (("raw", raw), ("den", den)):
-            with mrcfile.new(self.root / (name + ".mrcs")) as f:
-                f.set_data(stack)
+        raw, den = self.write_stacks()
         np.testing.assert_array_equal(source["read"](0,"raw"), raw[1].reshape(200,2,250,2).mean((1,3)))
         np.testing.assert_array_equal(source["read"](0,"denoised"), den[0])
         with self.assertRaises(ValueError):
@@ -162,11 +207,7 @@ class InspectorBridgeTests(unittest.TestCase):
         self.connect.return_value = Project(find_job=self.project.find_job,
                                             find_workspace=self.project.find_workspace,
                                             create_external_job=self.project.create_external_job)
-        raw = np.arange(2*400*500, dtype=np.float32).reshape(2, 400, 500)
-        den = np.arange(2*200*250, dtype=np.float32).reshape(2, 200, 250)
-        for name, stack in (("raw", raw), ("den", den)):
-            with mrcfile.new(self.root / (name + ".mrcs"), data=stack):
-                pass
+        raw, den = self.write_stacks()
         source = self.open(denoised="J3")
         lookup.return_value = self.root / "other"
         for i in (0, 1):
@@ -211,10 +252,10 @@ class InspectorBridgeTests(unittest.TestCase):
         self.donor["surface2d/scored"][2] = 1
         job = self.jobs["J2"]
         with patch.object(job, "load_output", wraps=job.load_output) as load:
-            source = self.open(preview_fields=1, denoised="J3", metrics="J4")
+            source = self.open(preview_fields=1, denoised="J3", metrics="J4", read_only=True)
         self.assertEqual(load.call_args_list, [call("picks", slots=["location", "pick_stats"]),
                                                call("picks", slots=["alignments3D"])])
-        self.assertIn("preview", source["name"].lower())
+        self.assertIn("Subset", source["name"])
         self.assertIsNone(source["publish"])
         self.assertEqual(source["uids"], list(map(str, self.picks["uid"][[1, 3]])))
         self.assertEqual([item["uid"] for item in source["images"]], [str(self.raw["uid"][0])])
@@ -402,7 +443,8 @@ class InspectorBridgeTests(unittest.TestCase):
         source = self.open(preview_fields=3, denoised="J3", alignment="3D")
         self.assertEqual(source["uids"], list(map(str, self.picks["uid"][[0, 2]])))
         np.testing.assert_allclose(source["xy"], [[122.75, 100.75]] * 2)
-        self.assertIsNone(source["publish"])
+        self.assertTrue(callable(source["publish"]))
+        self.assertEqual(source["limited_fields"], 1)
         self.jobs["J1"] = Job("J1", "exposures", self.raw.take([2]))
         with self.assertRaisesRegex(ValueError, "No picked micrographs"):
             self.open(preview_fields=1)
@@ -413,7 +455,9 @@ class InspectorBridgeTests(unittest.TestCase):
         self.jobs["J2"] = Job("J2", "picks", self.picks)
         preview, full = self.open(preview_fields=99), self.open()
         self.assertEqual(preview["uids"], full["uids"])
-        self.assertIsNone(preview["publish"])
+        self.assertTrue(callable(preview["publish"]))
+        self.assertEqual(preview["limited_fields"], 2)
+        self.assertIsNone(full["limited_fields"])
         self.assertTrue(callable(full["publish"]))
         self.assertNotEqual(preview["identity"], full["identity"])
         self.assertEqual(preview["identity"], self.open(preview_fields=99)["identity"])
@@ -423,6 +467,255 @@ class InspectorBridgeTests(unittest.TestCase):
             with self.subTest(limit=limit), self.assertRaisesRegex(ValueError, "positive integer"):
                 self.open(preview_fields=limit)
         self.connect.assert_not_called()
+
+    def test_read_only_is_explicit_and_does_not_change_saved_review(self):
+        for limit in (1, None):
+            with self.subTest(limit=limit):
+                locked = self.open(preview_fields=limit, read_only=True)
+                writable = self.open(preview_fields=limit)
+                self.assertIsNone(locked["publish"])
+                self.assertTrue(callable(writable["publish"]))
+                self.assertEqual(locked["identity"], writable["identity"])
+        self.project.create_external_job.assert_not_called()
+
+    def test_subset_outputs_use_review_uid_order_and_restore_every_slot_only_at_export(self):
+        job = self.jobs["J2"]
+        original = job.load_output
+
+        def shuffled(name, slots):
+            data = original(name, slots)
+            return data.take([3, 0, 2, 1]) if "blob" in slots else data
+
+        groups = dict(accepted=[0], rejected=[], undecided=[1], class_good=[0])
+        with patch.object(job, "load_output", side_effect=shuffled) as load:
+            src = self.open(preview_fields=1, metrics="J4", denoised="J3")
+            self.assertEqual(src["uids"], list(map(str, self.picks["uid"][[1, 3]])))
+            self.assertEqual(src["preview"](groups), dict(accepted=1, rejected=0, undecided=1, class_good=1))
+            self.assertFalse(any("blob" in c.kwargs["slots"] for c in load.call_args_list))
+            self.project.create_external_job.assert_not_called()
+            self.assertEqual(src["publish"]("W1", groups), "J5")
+            self.assertEqual(set(load.call_args.kwargs["slots"]), self.picks.prefixes())
+        self.assertIn("Subset · 1 micrograph", self.project.create_external_job.call_args.kwargs["title"])
+        self.assertIn("Subset · 1 micrograph", self.external.log.call_args_list[0].args[0])
+        self.assertEqual(self.external.connect.call_count, 4)
+        for group, subset in groups.items():
+            saved = self.jobs["J5"].data[group]
+            self.assertEqual(saved.prefixes(), self.picks.prefixes())
+            rows = np.array([1, 3])[subset]
+            for key, values in self.picks.items():
+                np.testing.assert_array_equal(saved[key], values[rows])
+            self.assert_micrographs(group, [0] if subset else [], den_rows=[1] if subset else [])
+
+    def test_subset_selected_only_preserves_source_center_and_particle_stack(self):
+        src = self.open(preview_fields=1, alignment="3D")
+        groups = {"selected": np.array([0], dtype=np.uint32)}
+        self.assertEqual(src["preview"](groups), {"selected": 1})
+        self.assertEqual(src["publish"]("W2", groups), "J5")
+        self.external.add_output.assert_any_call(
+            type="particle", name="selected", slots=["location"], passthrough="particles")
+        self.assertEqual(set(self.jobs["J5"].data), {"selected", "micrographs_selected"})
+        self.assert_micrographs("selected", [0])
+        saved = self.jobs["J5"].data["selected"]
+        for key, values in self.picks.items():
+            np.testing.assert_array_equal(saved[key], values[[1]])
+        self.assertIn("Subset · 1 micrograph · Selected only", self.project.create_external_job.call_args.kwargs["title"])
+        self.assertIn("Selected only", self.external.log.call_args_list[0].args[0])
+
+    def test_full_selected_only_rejects_empty_unsorted_or_mixed_groups(self):
+        src = self.open()
+        for rows in ([], [1, 1], [False, 1], [3, 0], [4], [-1], [.1], [[1]], 2):
+            with self.subTest(rows=rows), self.assertRaises(ValueError):
+                src["publish"]("W2", {"selected": rows})
+        with self.assertRaises(ValueError):
+            src["preview"]({**self.groups, "selected": [1]})
+        self.project.find_workspace.assert_not_called()
+        self.project.create_external_job.assert_not_called()
+        src["publish"]("W2", {"selected": [0, 3]})
+        self.assertEqual(set(self.jobs["J5"].data), {"selected", "micrographs_selected"})
+        np.testing.assert_array_equal(self.jobs["J5"].data["selected"]["uid"], self.picks["uid"][[0, 3]])
+        self.assert_micrographs("selected", [0, 1])
+
+    def test_selected_micrographs_deduplicate_in_aligned_order_and_join_denoised_by_uid(self):
+        # The first particle belongs to the second exposure. Adjacent uint64
+        # UIDs must remain distinct. A third, unoccupied exposure is excluded.
+        self.raw["uid"][:2] = np.array([2**64 - 18, 2**64 - 19], np.uint64)
+        self.picks["location/micrograph_uid"] = self.raw["uid"][[1, 0, 1, 0]]
+        self.den["uid"] = self.raw["uid"][[1, 0]]
+        self.den["ctf/df1_A"][:] = 1.  # The aligned source owns its CTF.
+        self.raw["mscope_params/accel_kv"] = np.array([300., 200., 100.], dtype=np.float32)
+        self.jobs["J1"].add("exposures", self.raw)
+        job = self.jobs["J1"]
+        original = job.load_output
+
+        def shuffled(name, slots=None):
+            data = original(name, slots)
+            return data.take([2, 1, 0]) if slots is None else data
+
+        with patch.object(job, "load_output", side_effect=shuffled) as load:
+            with patch.object(cs, "load_plane") as read:
+                src = self.open(denoised="J3", preview_fields=2)
+                self.assertEqual(src["preview"]({"selected": [0, 1, 2]}), {"selected": 3})
+                self.assertNotIn(call("exposures"), load.call_args_list)
+                read.assert_not_called()
+            self.assertEqual(src["publish"]("W2", {"selected": [0, 1, 2]}), "J5")
+            load.assert_any_call("exposures")
+        self.assert_micrographs("selected", [0, 1], den_rows=[1, 0])
+
+    def test_selected_micrographs_exclude_unselected_fields_inside_review(self):
+        src = self.open(denoised="J3", preview_fields=2)
+        self.assertEqual(len(src["images"]), 2)
+        src["publish"]("W1", {"selected": [0, 2]})
+        self.assert_micrographs("selected", [1], den_rows=[0])
+
+    def test_log_samples_are_bounded_and_retain_review_row_numbers(self):
+        fields = np.tile(np.arange(12), 16)
+        # Only alternate picks on odd fields are selected, interleaved with other rows.
+        selected = np.flatnonzero((fields % 2 == 1) & ((np.arange(len(fields)) // 12) % 2 == 0))
+        groups = {"selected": selected}
+        exposures = {"micrographs_selected": field_groups(fields, groups)["selected"]}
+        samples = list(inspector_log._samples(fields, groups, exposures))
+        self.assertEqual(len(samples), 3)
+        self.assertEqual(len({field for _, field, _, _ in samples}), 3)
+        for name, field, rows, count in samples:
+            self.assertEqual(name, "selected")
+            self.assertEqual(count, 8)
+            self.assertEqual(len(np.unique(rows)), 4)
+            self.assertTrue(np.isin(rows, selected).all())
+            self.assertTrue((fields[rows] == field).all())
+
+        # Review classes duplicate accepted rows. Each primary group gets a panel,
+        # even when two groups refer to the same micrograph.
+        fields = np.array([1, 0, 1, 0])
+        exposures = {"micrographs_" + k: v for k, v in field_groups(fields, self.groups).items()}
+        samples = list(inspector_log._samples(fields, self.groups, exposures))
+        self.assertCountEqual([name for name, *_ in samples], ["accepted", "rejected", "undecided"])
+        for name, field, rows, count in samples:
+            np.testing.assert_array_equal(rows, self.groups[name])
+            self.assertTrue((fields[rows] == field).all())
+
+    def test_selected_image_log_reads_only_matching_micrograph_after_confirmation(self):
+        self.write_stacks()
+        src = self.open(denoised="J3", preview_fields=2, alignment="3D")
+        groups = {"selected": [1]}
+        with patch.object(cs, "load_plane", wraps=cs.load_plane) as read, \
+                patch.object(inspector_log, "_crop", wraps=inspector_log._crop) as crop:
+            self.assertEqual(src["preview"](groups), {"selected": 1})
+            read.assert_not_called()
+            self.project.create_external_job.assert_not_called()
+            self.external.log_plot.assert_not_called()
+            self.external.set_tile_image.assert_not_called()
+            self.assertEqual(src["publish"]("W2", groups), "J5")
+        read.assert_called_once()
+        info = read.call_args.args[1]
+        self.assertEqual((info["file"], info["idx"]), ("den.mrcs", 0))
+        crop.assert_called_once()
+        np.testing.assert_allclose(crop.call_args.args[1], src["xy"][1])
+        self.assert_micrographs("selected", [0], den_rows=[1])
+        for upload in (self.external.log_plot, self.external.set_tile_image):
+            upload.assert_called_once()
+            stream = upload.call_args.args[0]
+            self.assertIsInstance(stream, BytesIO)
+            with Image.open(BytesIO(stream.read())) as image:
+                self.assertEqual(image.format, "PNG")
+                image.verify()
+        plot = self.external.log_plot.call_args
+        self.assertEqual(plot.kwargs["formats"], ["png"])
+        self.assertTrue(plot.kwargs["text"])
+
+    def test_image_log_falls_back_to_original_and_uploads_fail_independently(self):
+        self.write_stacks()
+        # Metadata is intact but the denoised file cannot be used.
+        (self.root / "den.mrcs").write_bytes(b"invalid MRC")
+        self.external.log_plot.side_effect = RuntimeError("event upload unavailable")
+        self.external.set_tile_image.side_effect = RuntimeError("tile upload unavailable")
+        src = self.open(denoised="J3")
+        with patch.object(cs, "load_plane", wraps=cs.load_plane) as read:
+            self.assertEqual(src["publish"]("W1", {"selected": [0, 2]}), "J5")
+        self.assertEqual([(c.args[1]["file"], c.args[1]["idx"]) for c in read.call_args_list],
+                         [("den.mrcs", 1), ("raw.mrcs", 0)])
+        self.external.log_plot.assert_called_once()
+        self.external.set_tile_image.assert_called_once()
+        warnings = [c.args[0] for c in self.external.log.call_args_list if "Could not" in c.args[0]]
+        self.assertTrue(any("event log" in message for message in warnings))
+        self.assertTrue(any("thumbnail" in message for message in warnings))
+        self.assert_micrographs("selected", [1], den_rows=[0])
+
+    def test_missing_images_preserve_group_outputs_and_warn_in_log(self):
+        self.project.download_file = Mock(side_effect=OSError("missing micrograph"))
+        self.assertEqual(self.open()["publish"]("W1", self.groups), "J5")
+        self.external.log_plot.assert_not_called()
+        self.external.set_tile_image.assert_not_called()
+        self.assertTrue(any("No sample images" in c.args[0] for c in self.external.log.call_args_list))
+        self.assert_micrographs("accepted", [1])
+        self.assert_micrographs("rejected", [0])
+        self.assert_micrographs("undecided", [0])
+
+    def test_explicit_denoised_source_replaces_original_denoised_slot(self):
+        aligned = self.den.take([1, 0])
+        aligned[cs.DENOISED + "/path"][:] = b"old.mrcs"
+        self.jobs["J1"].add("exposures", aligned)
+        src = self.open(denoised="J3")
+        src["publish"]("W2", {"selected": [0, 1]})
+        self.assert_micrographs("selected", [0, 1], den_rows=[1, 0])
+        slots = {c.kwargs["name"]: c.kwargs["slots"] for c in self.external.add_input.call_args_list}
+        self.assertEqual(slot_names(slots["micrographs"]), {cs.RAW, "ctf"})
+        self.assertEqual(slots["denoised"], [dict(name=cs.DENOISED, dtype=cs.RAW)])
+
+    def test_subset_refuses_inconsistent_full_exposure_read_before_creating_job(self):
+        src = self.open(preview_fields=1)
+        job = self.jobs["J1"]
+        original = job.load_output
+
+        def changed(name, slots=None):
+            return original(name, slots) if slots is not None else full
+
+        wrong_plane = self.raw.take([0, 1, 2])
+        wrong_plane["micrograph_blob/idx"][0] = 99
+        for issue, full in [("missing uid", self.raw.take([1, 2])),
+                            ("duplicate uid", self.raw.take([0, 0, 1])),
+                            ("missing slot", self.raw.filter_prefixes([cs.RAW])),
+                            ("wrong plane", wrong_plane)]:
+            with self.subTest(issue=issue), patch.object(job, "load_output", side_effect=changed):
+                with self.assertRaises(ValueError):
+                    src["publish"]("W2", {"selected": [0]})
+        self.project.create_external_job.assert_not_called()
+
+    def test_subset_refuses_changed_preview_alignment_or_job_run(self):
+        job = self.jobs["J2"]
+        job.model = Obj(completed_count=1, completed_at="before")
+        src = self.open(preview_fields=1)
+        for key, row, replacement in [("location/center_x_frac", 1, .4), ("pick_stats/ncc_score", 3, .7),
+                                      ("alignments3D/shift", (1, 0), 4.)]:
+            previous = self.picks[key][row]
+            self.picks[key][row] = replacement
+            with self.subTest(key=key), self.assertRaisesRegex(ValueError, "changed"):
+                src["publish"]("W2", {"selected": [0]})
+            self.picks[key][row] = previous
+        job.model.completed_count += 1
+        with self.assertRaisesRegex(ValueError, "changed"):
+            src["publish"]("W2", {"selected": [0]})
+        self.project.create_external_job.assert_not_called()
+
+    def test_subset_refuses_inconsistent_full_slot_read(self):
+        src = self.open(preview_fields=1)
+        job = self.jobs["J2"]
+        original = job.load_output
+
+        def changed(name, slots):
+            data = original(name, slots)
+            if "blob" in slots:
+                if issue == "missing uid":
+                    return data.take([0, 1, 2])
+                if issue == "missing slot":
+                    return data.filter_prefixes(set(slots) - {"blob"})
+                data["location/center_x_frac"][1] = .2
+            return data
+
+        for issue in ("missing uid", "missing slot", "wrong center"):
+            with self.subTest(issue=issue), patch.object(job, "load_output", side_effect=changed):
+                with self.assertRaises(ValueError):
+                    src["publish"]("W2", {"selected": [0]})
+        self.project.create_external_job.assert_not_called()
 
     def test_shift_and_publish_all_slots(self):
         source = self.open(alignment="3D", metrics="J4", denoised="J3")
@@ -436,8 +729,12 @@ class InspectorBridgeTests(unittest.TestCase):
         self.assertEqual(self.external.add_input.call_count, 4)
         particle_slots = self.external.add_input.call_args_list[0].kwargs["slots"]
         self.assertEqual({item["name"] for item in particle_slots}, self.picks.prefixes())
-        for call in self.external.add_output.call_args_list:
-            self.assertEqual(call.kwargs["passthrough"], "particles")
+        self.assertEqual(set(self.jobs["J5"].data),
+                         set(self.groups) | {"micrographs_" + k for k in self.groups})
+        self.assert_micrographs("accepted", [1], den_rows=[0])
+        self.assert_micrographs("rejected", [0], den_rows=[1])
+        self.assert_micrographs("undecided", [0], den_rows=[1])
+        self.assert_micrographs("class_empty", [1], den_rows=[0])
         saved = self.jobs["J5"].data["accepted"]
         self.assertEqual(saved.prefixes(), self.picks.prefixes())
         np.testing.assert_array_equal(saved["uid"], self.picks["uid"][[0,2]])
@@ -478,6 +775,8 @@ class InspectorBridgeTests(unittest.TestCase):
         np.testing.assert_array_equal(source["metrics"]["Picks on field"], [2, 2, 2, 2])
         source["publish"]("W2", self.groups)
         self.assertEqual(self.external.connect.call_count, 2)
+        self.assert_micrographs("accepted", [0])
+        self.assert_micrographs("rejected", [1])
 
     def test_avoid_dropping_pick_on_partial_bin(self):
         self.raw[cs.RAW + "/shape"][:,1] = 501
@@ -497,6 +796,9 @@ class InspectorBridgeTests(unittest.TestCase):
         source["publish"]("W3", groups)
         self.assertEqual(self.jobs["J5"].outputs["rejected"].num_items, 0)
         self.assertEqual(self.jobs["J5"].data["undecided"].prefixes(), {"location"})
+        self.assert_micrographs("accepted", [])
+        self.assert_micrographs("rejected", [])
+        self.assert_micrographs("undecided", [0, 1])
 
     def test_invalid_and_changed_sources_do_not_create_job(self):
         source = self.open()
@@ -534,10 +836,20 @@ class InspectorBridgeTests(unittest.TestCase):
     def test_detect_post_finalization_corruption(self):
         def bad_save(name, table):
             self.save(name, table)
-            self.jobs["J5"].data[name]["alignments3D/split"][:] = 9
+            if name == "accepted":
+                self.jobs["J5"].data[name]["alignments3D/split"][:] = 9
         self.external.save_output.side_effect = bad_save
         with self.assertRaisesRegex(RuntimeError, "J5.*alignments3D/split"):
             self.open()["publish"]("W1", self.groups)
+
+    def test_detect_post_finalization_corrupt_exposure_slot(self):
+        def bad_save(name, table):
+            self.save(name, table)
+            if name == "micrographs_selected":
+                self.jobs["J5"].data[name][cs.DENOISED + "/idx"][:] = 99
+        self.external.save_output.side_effect = bad_save
+        with self.assertRaisesRegex(RuntimeError, "J5.*micrographs_selected"):
+            self.open(denoised="J3", preview_fields=1)["publish"]("W1", {"selected": [0]})
 
 
 if __name__ == "__main__":

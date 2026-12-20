@@ -62,6 +62,10 @@ main{min-height:0;display:grid;grid-template-columns:minmax(0,1fr) clamp(370px,3
 .seg button{border:0;padding:5px 10px;background:transparent;color:var(--muted);min-height:25px}
 .seg button.active,.seg button.active:hover{background:var(--soft);color:var(--ink);box-shadow:inset 0 0 0 1px var(--active-line)}
 .shelf{gap:12px;font-size:12px}.shelf input[type=number]{width:68px}
+#imageAdjustments{display:flex;align-items:center;gap:10px;flex-wrap:wrap}
+#displayKind{color:var(--accent);border-left:1px solid var(--line);padding-left:12px;min-width:11ch}
+#contrastValue{min-width:4ch;font-variant-numeric:tabular-nums}
+@media(max-width:480px){#imageAdjustments{display:contents}}
 #plots svg{vertical-align:-2px;margin-right:3px;color:var(--accent)}
 #positionsPanel{padding:0 14px 9px;gap:10px}
 #positions{font-size:12px;min-height:26px;padding:3px 6px}
@@ -176,6 +180,29 @@ h2{margin:0;font-size:14px;font-weight:610;letter-spacing:-.2px}
 #magnify{width:clamp(86px,13vh,144px);aspect-ratio:1;flex:none;border-radius:5px}
 #magnify.editable{cursor:crosshair}
 #magnify.editable:hover{outline:1px solid var(--accent);outline-offset:2px}
+#cropSide{display:contents}
+#cropCaption{display:none}
+#inspect.withClass{gap:8px}
+#inspect.withClass #cropSide,#class2d{display:grid;grid-template-columns:minmax(0,1fr);gap:4px;flex:none;width:min(26%,clamp(86px,13vh,144px));text-align:center;font-size:11px;line-height:16px}
+#inspect.withClass #magnify,#classPreview,#classPreview img{width:100%;aspect-ratio:1;display:block;border-radius:5px}
+#inspect.withClass #cropCaption{display:block;color:var(--muted)}
+#class2d{padding:0;border:0;background:none;color:var(--accent);cursor:zoom-in}
+#class2d span{margin:0}
+#class2d:disabled{opacity:1;cursor:default;color:var(--muted)}
+#class2d.retry{cursor:pointer}
+#classCaption{overflow:hidden;text-overflow:ellipsis}
+#class2d:enabled:not(.retry) #classCaption::after{content:' ↗'}
+#class2d #classPreview{display:grid;place-items:center;background:var(--bg);color:var(--muted)}
+#class2d:hover:not(:disabled) #classPreview{outline:1px solid var(--accent);outline-offset:2px}
+#classProbability{display:flex;justify-content:space-between;color:var(--muted);font-size:12px;line-height:1.65}
+#classProbability:has(b:empty){visibility:hidden}
+#classProbability b{color:var(--ink);font-weight:500}
+#dialog:has(#classCompare){width:min(94%,780px,calc(170vh - 180px))}
+#classCompare{display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:12px;margin-top:12px}
+#classCompare figure{margin:0}
+#classCompare figcaption{margin:5px 0;color:var(--accent)}
+#classCompare+p{margin:6px 0 0;overflow-wrap:anywhere;color:var(--muted);font-size:12px}
+#dialog:has(#classCompare) #actions{display:none}
 #particleinfo{min-width:0;flex:1}
 #centeredit{display:flex;align-items:center;gap:8px;flex-wrap:wrap;color:var(--accent);font-size:11px;min-height:24px}
 #resetcenter{color:var(--ink);font-size:11px;min-height:22px;padding:2px 7px}
@@ -253,3 +280,36 @@ dialog h2{font-size:17px}dialog p{color:var(--accent);line-height:1.55}
 dialog summary{cursor:pointer;color:var(--accent);font-weight:600}
 dialog details strong{color:var(--ink)}
 dialog .exportMetrics{color:var(--ink);white-space:normal}
+#dialog:has(.jobScope){width:min(94%,540px)}
+#dialog:has(.jobScope) p{font-size:12px;color:var(--muted);margin:6px 0;line-height:1.4}
+#dialog:has(.jobScope) h3{font-size:13px;margin:13px 0 7px}
+#dialog:has(.jobScope) #actions{margin-top:12px}
+.jobScope{padding:9px 12px;margin-top:10px;border:1px solid var(--line);border-radius:var(--radius);background:var(--inset);overflow-wrap:anywhere}
+.jobScope.limited{border-color:#956b3d;background:#2d2825}
+.jobScope.limited strong{color:var(--amber)}
+.jobScope .quiet{margin-top:3px}
+#jobEditor{padding-bottom:14px;border-bottom:1px solid var(--line)}
+#jobEditor .seg{flex-wrap:wrap}
+#jobEditor .seg button{flex:1}
+#jobEditor .bar{flex-wrap:wrap;margin-top:10px}
+#jobWorkspace{width:96px}
+#jobCounts{display:flex;flex-wrap:wrap;gap:4px 16px;margin-top:7px}
+#jobCounts .pair{margin:0;font-size:12px;gap:5px}
+#jobCounts .pair span:last-child{font-weight:600}
+#jobClasses{max-height:20vh;overflow:auto;font-size:12px}
+#jobClasses .pair{margin:3px 0}
+#jobError:not(:empty),.jobWarning:not(:empty){margin-top:6px;color:var(--amber)}
+.outputCounts{max-height:max(160px,26vh);overflow:auto;background:var(--input);border-radius:var(--radius);font-size:12px}
+.outputCounts table{border-spacing:0;width:100%;table-layout:fixed}
+.outputCounts th,.outputCounts td{padding:6px 10px;text-align:left;vertical-align:top}
+.outputCounts th{position:sticky;top:0;background:var(--inset);color:var(--muted)}
+.outputCounts th:first-child{width:40%}
+.outputCounts tr+tr td{border-top:1px solid var(--line)}
+.outputCounts td+td,.outputCounts th+th{border-left:1px solid var(--line)}
+.outputCounts .pair{margin:0;font-weight:600}
+.outputCounts .pair span:first-child{color:var(--accent);font:12px/1.45 ui-monospace,monospace;white-space:normal;overflow-wrap:anywhere}
+@media(max-width:520px){
+ .outputCounts .pair{flex-direction:column-reverse;gap:2px}
+ .outputCounts th,.outputCounts td{padding:5px 7px}
+ .outputCounts{max-height:max(210px,32vh)}
+}

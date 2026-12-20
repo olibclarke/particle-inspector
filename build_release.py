@@ -8,8 +8,8 @@ HERE = Path(__file__).resolve().parent
 # Never glob a working directory. It may contain credentials, cached data,
 # reviews, deployment scripts or local previews with embedded micrographs.
 APP = (
-    'particle_inspector.py', 'inspector_bridge.py', 'inspector_features.py', 'inspector_images.py',
-    'inspector_rank.py', 'inspector_star.py', 'inspector_relion.py', 'relion_mrc.py',
+    'particle_inspector.py', 'inspector_bridge.py', 'inspector_class2d.py', 'inspector_features.py', 'inspector_images.py',
+    'inspector_log.py', 'inspector_rank.py', 'inspector_star.py', 'inspector_relion.py', 'relion_mrc.py',
     'cs_bridge.py', 'picker_login.py', 'teach_display.py', 'teach_import.py',
     'inspector.css', 'inspector.html', 'inspector.js', 'inspector_rank.js', 'inspector_plots.js',
     'inspector_overlays.js', 'inspector_wire.js', 'inspector_wire.py', 'inspector_thumbs.js',
@@ -17,7 +17,8 @@ APP = (
 )
 REPOSITORY = APP + (
     'README.md', 'build_release.py', '.gitignore', '.github/workflows/test.yml',
-    'test_app.py', 'test_inspector_bridge.py', 'test_inspector_features.py',
+    'test_app.py', 'test_class2d.py', 'check_class2d.py', 'check_export.py',
+    'test_inspector_bridge.py', 'test_inspector_features.py',
     'test_inspector_images.py', 'test_inspector_rank.py', 'test_inspector_relion.py',
     'test_inspector_star.py', 'test_offline_rank.py', 'test_relion_mrc.py', 'test_release.py',
     'test_decisions.py', 'test_wire.py', 'test_parallel.py', 'check_thumbs.py', 'check_decisions.py',

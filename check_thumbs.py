@@ -33,6 +33,7 @@ class Gallery:
             fields=[i//36 for i in range(N)],
             xy=[[28 + i%6*40, 28 + i//6%6*40] for i in range(N)]))
         self.calls = []
+        self.crop_settings = set()
         self.hold = False
         self.held = []
         self.fail = None
@@ -51,6 +52,8 @@ class Gallery:
             rows = [item[0] for item in body['items']]
             assert len(set(rows)) == len(rows)
             self.calls.append((body['kind'], rows))
+            if 0 in rows:
+                self.crop_settings.add((body['kind'], body['contrast'], body['lp'], body['scale']))
             data = bytearray()
             for row in rows:
                 image = png(row, body['kind'] == 'raw') if row != self.fail else b''
@@ -147,6 +150,54 @@ def check(page, gallery):
         }
         return cache.bytes>0&&thumbnails.cache.bytes>0;
     }""")
+
+    # Compare the actual displayed URLs and batch requests, including when
+    # cycling back to a previously cached image.
+    def display(kind, contrast, lp, size=228, scale=1.6):
+        verify(kind == 'raw')
+        page.wait_for_function("fieldState?.img && document.querySelector('#magnify img')?.naturalWidth")
+        controls, field, tile, enlarged = page.evaluate("""() => {
+            function settings(url) {
+                const q=new URL(url).searchParams;
+                return [q.get('kind'), +q.get('contrast'), +q.get('lp'), +q.get('scale')];
+            }
+            return [
+                [+$('contrast').value, +$('lp').value, +$('size').value, +$('scale').value, $('width').textContent],
+                settings(fieldState.img.src),
+                settings(document.querySelector('#tiles [data-row="0"] img').dataset.tileUrl),
+                settings(document.querySelector('#magnify img').dataset.tileUrl)
+            ];
+        }""")
+        assert controls == [contrast, lp, size, scale, f'{round(72*scale)} Å'], controls
+        assert page.inner_text('#displayKind') == ('Original' if kind == 'raw' else 'Denoised')
+        assert page.inner_text('#contrastValue') == f'{contrast:.1f}×'
+        assert page.get_attribute(f'[data-kind="{kind}"]', 'aria-pressed') == 'true'
+        assert field[:3] == [kind, contrast, lp], field
+        assert tile == enlarged == [kind, contrast, lp, scale], (tile, enlarged)
+        assert tuple(tile) in gallery.crop_settings
+
+    page.click('#display')
+    page.press('#size', 'End')
+    page.press('#scale', 'ArrowRight')
+    page.press('#contrast', 'ArrowRight')
+    page.select_option('#lp', '30')
+    display('raw', 1.1, 30)
+    page.click('[data-kind=denoised]')
+    display('denoised', 1, 0)
+    page.press('#contrast', 'ArrowLeft')
+    page.select_option('#lp', '15')
+    display('denoised', .9, 15)
+    page.focus('#scroll')
+    page.keyboard.down('Space')
+    display('raw', 1.1, 30)
+    page.keyboard.up('Space')
+    display('denoised', .9, 15)
+    page.click('[data-kind=raw]')
+    display('raw', 1.1, 30)
+    page.click('#resetview')
+    display('raw', 1, 0, 128, 1.5)
+    page.click('[data-kind=denoised]')
+    display('denoised', .9, 15, 128, 1.5)
     assert not errors, errors
 
 
@@ -159,7 +210,7 @@ def main():
         context.route('**/*', gallery.handle)
         check(context.new_page(), gallery)
         browser.close()
-    print('Thumbnail batching, prefetch, stale responses, error recovery and cache limits passed.')
+    print('Thumbnail batching, prefetch, stale responses, recovery, cache limits and display settings passed.')
 
 
 if __name__ == '__main__':

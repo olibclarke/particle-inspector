@@ -1,4 +1,5 @@
-"""Exercise sparse saves, undo, retry and import on 100,028 rows in offline Chrome."""
+"""Exercise decisions, import and chunked CSV export on 100,028 rows in offline Chrome."""
+import csv
 from urllib.parse import urlsplit
 
 import numpy as np
@@ -133,6 +134,28 @@ def check(page, review):
     page.wait_for_function('ready && rows.length===100028')
     assert page.evaluate('documentState()') == review.data['doc']
 
+    # Catch a single giant CSV string without allocating half a gigabyte.
+    with page.expect_download() as event:
+        largest = page.evaluate("""async () => {
+            const Original = window.Blob;
+            let largest = 0;
+            window.Blob = class extends Original {
+                constructor(parts, options) {
+                    super(parts, options);
+                    for (const p of parts) if (typeof p === 'string') largest = Math.max(largest, p.length);
+                }
+            };
+            try { await csv(false); return largest; }
+            finally { window.Blob = Original; }
+        }""")
+    assert 0 < largest < 2_000_000, largest
+    with event.value.path().open(encoding='utf-8', newline='') as file:
+        reader = csv.reader(file)
+        assert next(reader) == ['source_row', 'particle_uid', 'micrograph_uid', 'decision', 'class', 'example']
+        for i, uid in enumerate(review.data['uids']):
+            assert next(reader) == [str(i+1), uid, str(i//64), 'rejected' if i % 2 else 'accepted', '', '']
+        assert next(reader, None) is None
+
 
 def main():
     pc.imports()
@@ -145,7 +168,7 @@ def main():
         page.set_default_timeout(8000)
         check(page, review)
         browser.close()
-    print('100,028-row sparse saves, undo, retry, import and bulk packing passed.')
+    print('100,028-row sparse saves, undo, retry, import, bulk packing and chunked CSV passed.')
 
 
 if __name__ == '__main__':

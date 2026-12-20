@@ -16,7 +16,7 @@ from threading import BoundedSemaphore, Condition, RLock, local
 
 import numpy as np
 from PIL import Image
-from scipy.ndimage import gaussian_filter, map_coordinates
+from scipy.ndimage import affine_transform, gaussian_filter, map_coordinates
 
 import cs_bridge
 from teach_display import lowpass as filter_plane, render, standardize
@@ -231,6 +231,22 @@ def _crop(plane, center, width, side, display):
     return tile
 
 
+def _class_crop(plane, pose, offset_A, pixel, width_A, side=256):
+    """Sample a class in the particle frame. offset_A is crop center minus class center (x,y)."""
+    # scipy maps output to input in (row, column) order. CryoSPARC's pose
+    # rotates the displayed template counterclockwise, in radians.
+    c, s = math.cos(pose), math.sin(pose)
+    rotation = np.array([[c, s], [-s, c]])
+    step = width_A / (side * pixel)
+    center = (np.asarray(plane.shape) - 1) / 2
+    origin = center + rotation @ (np.asarray(offset_A)[::-1] / pixel - (side - 1) / 2 * step)
+    if step > 1.05:
+        # Bound the kernel even for a bad sampling value in the source metadata.
+        plane = gaussian_filter(plane, min(max(plane.shape), .5 * math.sqrt(step * step - 1)))
+    return affine_transform(plane, rotation * step, offset=origin, output_shape=(side, side),
+                            order=1, mode='constant', cval=0., prefilter=False)
+
+
 class Images:
     """Thread-safe per-source image cache. Never open an extracted particle stack."""
 
@@ -248,11 +264,12 @@ class Images:
         # Independent byte budgets keep large fields from displacing thumbnails
         # and prevent background descriptor preparation from flushing display
         # planes. A preview often revisits both sources on the same 32 fields.
-        preview = bool(src.get('endpoints')) and not src.get('publish')
+        preview = bool(src.get('limited_fields')) or (bool(src.get('endpoints')) and not src.get('publish'))
         self.planes = _Cache((512 if preview else 256) << 20)
         self.displays = _Cache(128 << 20)
         self.pngs = _Cache(128 << 20)
         self.field_pngs = _Cache(64 << 20)
+        self.class_planes = _Cache(64 << 20)
         pixel = [row['psize_A'] for row in src['images']]
         self.min_lowpass = 2 * max(pixel)
         self.max_lowpass = max(200., 8 * min(pixel))
@@ -373,6 +390,41 @@ class Images:
         if not .8 <= scale <= 3.:
             raise ValueError('Crop width must be 0.8 to 3 particle diameters.')
         return self._thumbnail(self._tile_key(row, kind, lowpass, contrast, scale, center))
+
+    def class_average(self, row, scale, center=None):
+        """Read only the assigned class. Never transform or rescore the particle itself."""
+        row = _index(row, len(self.src['fields']))
+        if type(scale) not in (float, int) or not .8 <= scale <= 3.:
+            raise ValueError('Crop width must be 0.8 to 3 particle diameters.')
+        center = self.src['xy'][row] if center is None else checked_center(self.src, row, center)
+        lookup = self.src.get('class2d')
+        item = lookup(row) if lookup else None
+        if item is None:
+            return None, None
+        grid = self.src['images'][self.src['fields'][row]]['psize_A']
+        aligned = self.src.get('positions', {}).get('2D')
+        if aligned is not None:
+            offset = (center - aligned[row]) * grid
+        else:
+            offset = (center - self.src['class_origins'][row]) * grid + item['shift_A']
+        width = self.src['diameter'] * scale
+        if np.max(np.abs(offset)) > width / 2:
+            return item, None
+        info = item['info']
+        key = ('class', info['file'], info['idx'])
+
+        def load():
+            a = self.src['read_class'](info)
+            # Conventional CryoSPARC class averages have bright protein.
+            # Match dark-on-light micrograph contrast for the comparison.
+            return -standardize(a)
+
+        def draw():
+            plane = self._cached(self.class_planes, key, load)
+            tile = _class_crop(plane, item['pose'], offset, info['native_psize_A'], width)
+            return render(tile, 1.)
+
+        return item, self._cached(self.pngs, ('class2d', row, scale, tuple(center)), draw)
 
     def tiles(self, body):
         """Frame each PNG with its little-endian uint32 size, in request order.

@@ -31,6 +31,9 @@ function insideField(i,xy){
  return xy[0]>=-.5&&xy[0]<w-.5&&xy[1]>=-.5&&xy[1]<h-.5;
 }
 let source=data.sources.includes('denoised')?'denoised':'raw', flip=false;
+// Only the intensity controls follow the image source. Tile and crop sizes
+// stay on the shared controls so a comparison keeps the same field of view.
+const imageAdjustments=new Map();
 let scoreSettings=null, sortKey=orderKey, direction=1, version=0;
 // Provisional scores never enter the completed ranking, autosave or exports.
 let live=null;
@@ -145,7 +148,9 @@ new MutationObserver(records=>{
   else if(panel.bottom>box.bottom)toolsBox.scrollTop+=Math.min(panel.top-box.top,panel.bottom-box.bottom);
  }
 }).observe(toolsBox,{subtree:true,attributes:true,attributeFilter:['hidden']});
+let checkExport;
 function dialog(title,...items){
+ checkExport=null;
  $('title').textContent=title;$('body').replaceChildren(...items);$('actions').replaceChildren();
  if(!$('dialog').open)$('dialog').showModal();
 }
@@ -157,8 +162,9 @@ function postRequest(path,payload){
  if(data.binary)return inspectorWire.post(path,payload,true);
  return {method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(payload)};
 }
-async function api(path,payload){
+async function api(path,payload,signal){
  const init=payload?postRequest(path,{...payload,token:data.token,revision}):{headers:{}};
+ if(signal)init.signal=signal;
  if(data.binary)init.headers.Accept=inspectorWire.mime;
  const response=await fetch('/'+path,init);
  if(data.binary)return inspectorWire.read(response);
@@ -345,6 +351,7 @@ function updateCropWidth(){
 // Moving the selection or changing the view can reuse the same counts.
 let decisionCounts;
 function refreshStats(){
+ if($('dialog').open)checkExport?.();
  if(decisionCounts?.labels!==labels||decisionCounts.change!==change){
   let yes=0,no=0;for(const v of labels){if(v>0)yes++;else if(v<0)no++}
   decisionCounts={labels,change,all:n,yes,no,maybe:n-yes-no};
@@ -482,9 +489,9 @@ async function watchPreparation(){
 function keepSelection(){if(live)live.touched=true}
 // Defer plot updates and rank changes until the click has landed.
 let plotPressed=false;
-for(const target of [scroll,canvas,$('magnify'),$('plotCanvas')])target.addEventListener('pointerdown',e=>{
+for(const target of [scroll,canvas,$('magnify'),$('class2d'),$('plotCanvas')])target.addEventListener('pointerdown',e=>{
  if(e.isPrimary&&e.button===0)plotPressed=true;
- if(live&&!live.pressed&&e.isPrimary&&e.button===0&&e.target.closest('.tile,#field,#magnify,#plotCanvas'))
+ if(live&&!live.pressed&&e.isPrimary&&e.button===0&&e.target.closest('.tile,#field,#magnify,#class2d,#plotCanvas'))
   live.pressed=new Promise(resolve=>live.release=resolve);
 });
 for(const event of ['pointerup','pointercancel','blur'])window.addEventListener(event,()=>{
@@ -990,6 +997,73 @@ function centerField(){
  drawField();
 }
 function setZoom(factor){zoom=Math.max(1,Math.min(10,zoom*factor));centerField()}
+function classPosterior(p){
+ if(!Number.isFinite(p)||p<0||p>1)return '';
+ if(p>0&&p<.001)return '<0.1%';
+ if(p<1&&p>.999)return '>99.9%';
+ return +(100*p).toFixed(1)+'%';
+}
+function compareClass(i,scale,reference,name,posterior,endpoint){
+ const pair=create('div');pair.id='classCompare';
+ function panel(caption){
+  const figure=create('figure'),box=create('div',undefined,'examplethumb');
+  figure.append(box,create('figcaption',caption));pair.append(figure);return box;
+ }
+ const particle=panel('Particle #'+(i+1)+' · '+visibleType(view()));
+ panel(name+(posterior?' · Posterior '+posterior:'')).append(reference.cloneNode());
+ const source=[endpoint,Math.round(scale*data.diameter)+' Å across','Rotated into the particle frame'].filter(Boolean);
+ dialog('Assigned 2D class',pair,create('p',source.join(' · ')));
+ crop(particle,i,scale);
+}
+// Only the focused particle needs a reference. Changes in image source or
+// contrast affect the crop, but leave the class average in the same frame.
+const inspectClass=(()=>{
+ const button=$('class2d'),preview=$('classPreview'),caption=$('classCaption'),prob=$('classProbability');
+ const recent=createImageCache(8*1024*1024,128);
+ let current;
+ return function(i){
+  if(!data.class2D||offline)return;
+  const show=$('showClass2d').checked;
+  button.hidden=!show;$('inspect').classList.toggle('withClass',show);
+  $('cropCaption').textContent=visibleType(view());
+  const [x,y]=position(i),scale=+$('scale').value,key=[i,scale,x,y].join('/');
+  if(show&&current?.key===key)return;
+  clearTimeout(current?.timer);current?.controller.abort();
+  current=null;prob.hidden=!show;prob.lastElementChild.textContent='';preview.replaceChildren();
+  button.disabled=true;button.onclick=null;button.classList.remove('retry');
+  button.removeAttribute('aria-label');
+  if(!show)return;
+  const request=current={key,controller:new AbortController()};
+  caption.textContent='2D class';preview.textContent='Loading…';button.title='Assigned 2D class';
+  async function load(result){
+   try{
+    result??=await api('class2d',{i,scale,x,y},request.controller.signal);
+    if(request!==current)return;
+    if(!result.image){
+     preview.textContent='No match';button.title=result.reason||'No 2D class assignment';return;
+    }
+    const img=new Image(),name='2D class'+(Number.isInteger(result.classId)?' '+result.classId:'');
+    img.alt='Assigned '+name;img.src=result.image;
+    await img.decode();
+    if(request!==current)return;
+    recent.put(key,result,result.image.length*2);
+    const posterior=classPosterior(result.probability);
+    prob.lastElementChild.textContent=posterior;
+    preview.replaceChildren(img);caption.textContent=name;
+    button.disabled=false;button.title='Compare particle #'+(i+1)+' with its assigned '+name;
+    button.setAttribute('aria-label',button.title);
+    button.onclick=()=>compareClass(i,scale,img,name,posterior,result.endpoint);
+   }catch(e){
+    if(request!==current)return;
+    preview.textContent='Retry';button.disabled=false;button.classList.add('retry');
+    button.title=e.message||'Could not load class average';
+    button.onclick=()=>{current=null;inspectClass(i)};
+   }
+  }
+  const cached=recent.get(key);
+  if(cached)load(cached);else request.timer=setTimeout(load,90);
+ };
+})();
 function inspect(){
  const i=focus,f=data.fields[i],im=data.images[f],l=labels[i];
  $('filename').textContent=im.name;$('filename').title=im.name+' · '+im.uid;
@@ -997,6 +1071,7 @@ function inspect(){
  overlays.sync(f);
  const magnify=$('magnify'),cropKey=[i,view(),$('scale').value,$('lp').value,$('contrast').value,centers[i],alignment].join('/');
  if(magnify.dataset.key!==cropKey){magnify.dataset.key=cropKey;crop(magnify,i)}
+ inspectClass(i);
  const info=$('details'),status=l<0?'Rejected':l===0?'Undecided':l===1?'Accepted':classes[l-2];
  info.replaceChildren(create('strong','Particle #'+(i+1)+'  ·  '+status));
  if(relion){
@@ -1200,8 +1275,29 @@ function newClass(){
  input.oninput=()=>input.setCustomValidity('');
  input.onkeydown=e=>{if(e.key==='Enter')go.click()};input.focus();
 }
+function switchView(kind,temporary=false){
+ imageAdjustments.set(view(),{contrast:$('contrast').value,lp:$('lp').value});
+ source=kind;flip=temporary;
+ const next=imageAdjustments.get(view());
+ $('contrast').value=next?.contrast??$('contrast').defaultValue;
+ $('lp').value=next?.lp??'0';
+ renderDisplay();
+}
+function updateContrast(){
+ const text=(+$('contrast').value).toFixed(1)+'×';
+ $('contrastValue').textContent=text;
+ $('contrast').setAttribute('aria-valuetext',text);
+}
 function highlightSource(){
- document.querySelectorAll('[data-kind]').forEach(b=>b.classList.toggle('active',b.dataset.kind===view()));
+ const kind=view();
+ for(const button of document.querySelectorAll('[data-kind]')){
+  const active=button.dataset.kind===kind;
+  button.classList.toggle('active',active);
+  button.setAttribute('aria-pressed',String(active));
+ }
+ $('displayKind').textContent=visibleType(kind);
+ $('displayKind').hidden=data.sources.length<2;
+ updateContrast();
 }
 function renderDisplay(){
  highlightSource();invalidate();refreshStats();inspect();films();
@@ -1226,19 +1322,146 @@ async function csv(includeMeasurements){
  else for(const key of data.radial)order.delete(key);
  const keys=[...order];
  const shifts=Object.keys(centers).length?['review_dx_A','review_dy_A']:[];
- const lines=[['source_row',(data.connected||data.livePreview)?'particle_uid':'preview_key','micrograph_uid','decision','class','example',...shifts,...keys].map(q).join(',')];
+ // A complete review with measurements can exceed the browser's maximum
+ // string length. Encode bounded batches and let Blob concatenate the bytes.
+ const parts=[['source_row',(data.connected||data.livePreview)?'particle_uid':'preview_key','micrograph_uid','decision','class','example',...shifts,...keys].map(q).join(',')];
+ const lines=[];
  for(let i=0;i<n;i++){
   const im=data.images[data.fields[i]],delta=shifts.map((_,j)=>centers[i]?(centers[i][j]-launchXY[i][j])*im.psize_A:0);
   lines.push([i+1,data.uids[i],im.uid,labels[i]>0?'accepted':labels[i]<0?'rejected':'undecided',
    classes[labels[i]-2]||'',positive.includes(i)?'positive':negative.includes(i)?'negative':'',...delta,...keys.map(key=>val(key,i))].map(q).join(','));
+  if(lines.length===8192||i===n-1){
+   parts.push(new Blob(['\n',lines.join('\n')]));
+   lines.length=0;
+  }
  }
- download(lines.join('\n'),'particle_decisions.csv','text/csv');
+ download(new Blob(parts),'particle_decisions.csv','text/csv');
+}
+// One bit per source row, independent of sort order and any active filters.
+function selectedMask(){
+ const bytes=new Uint8Array(Math.ceil(n/8));
+ for(const i of chosen)bytes[i>>>3]|=1<<(i&7);
+ let text='';
+ for(let i=0;i<bytes.length;i+=16384)text+=String.fromCharCode(...bytes.subarray(i,i+16384));
+ return btoa(text);
+}
+function exportScope(){
+ const limited=data.limitedFields!=null,fields=data.limitedFields??data.images.length;
+ const box=create('div',undefined,'jobScope'+(limited?' limited':''));
+ box.append(create('strong',(limited?'Limited':'Full')+' review · '+num(fields)+' micrograph'+(fields===1?'':'s')+' · '+num(n)+' particle'+(n===1?'':'s')));
+ if(limited)box.append(create('div','All other micrographs and their particles are excluded.'));
+ box.append(create('div',data.name,'quiet'));
+ return box;
+}
+const originalRows='Outputs keep the original particle coordinates and metadata.';
+function jobEditor(counts){
+ $('body').append($('jobControls').content.cloneNode(true));
+ const workspace=$('jobWorkspace'),preview=$('previewJob'),note=$('jobNote'),errorBox=$('jobError');
+ const groups=$('jobGroups'),selection=$('jobSelected'),extra=$('jobClasses');
+ extra.append(...classes.map((name,i)=>pair('↳ Accepted / '+name,num(counts[i+3]))));
+ let selected=false,pending=false,generation=0;
+ function valid(){
+  preview.disabled=pending||(selected&&!chosen.size)||!workspace.value.trim();
+ }
+ function update(){
+  generation++;errorBox.textContent='';
+  selection.textContent='Selected particles ('+num(chosen.size)+')';
+  for(const button of [groups,selection]){
+   const active=button===(selected?selection:groups);
+   button.classList.toggle('active',active);button.setAttribute('aria-pressed',String(active));
+  }
+  extra.hidden=selected||!classes.length;
+  const total=selected?[0,0,0]:counts;
+  if(selected)for(const i of chosen)total[labels[i]<0?1:labels[i]>0?0:2]++;
+  $('jobCounts').replaceChildren(...['Accepted','Rejected','Undecided'].map((k,i)=>pair(k,num(total[i]))));
+  note.textContent=selected?(chosen.size?'Export selected particles and their matching micrographs, regardless of decision.':'Select particles in the gallery or use Select matches in Plots.'):
+   'Export every decision group with its matching micrographs. Unreviewed particles go to undecided. Filters and selection do not limit these groups.';
+  valid();
+ }
+ groups.onclick=()=>{selected=false;update()};
+ selection.onclick=()=>{selected=true;update()};
+ workspace.oninput=()=>{generation++;errorBox.textContent='';valid()};
+ workspace.onkeydown=e=>{if(e.key==='Enter'&&!e.repeat)preview.click()};
+ let displayed=selectedMask();
+ checkExport=()=>{
+  const next=selectedMask();
+  if(next!==displayed){displayed=next;update()}
+ };
+ update();
+ preview.onclick=async()=>{
+  const target=workspace.value.trim(),request=generation,mask=selected?displayed:undefined;
+  const active=()=>request===generation&&$('dialog').open&&workspace.isConnected;
+  pending=true;valid();preview.textContent='Checking…';errorBox.textContent='';
+  try{
+   if(!/^[Ww]?[1-9][0-9]*$/.test(target))throw new Error('Enter a workspace such as W1.');
+   queueSave();const saved=change;await writing;
+   if(!active())return;
+   if(saved!==change||saved!==savedChange)throw new Error('Save your review before publishing.');
+   const plan=await api('prepare',{workspace:target,selection:mask});
+   if(!active())return;
+   if(selected&&(plan.counts.selected!==chosen.size||Object.keys(plan.counts).length!==1))
+    throw new Error('The preview does not match your selection. Reload before exporting.');
+   confirmJob(plan,mask,saved);
+  }catch(e){if(active())errorBox.textContent=e.message}
+  finally{pending=false;preview.textContent='Preview job';valid()}
+ };
+}
+function outputCounts({counts,micrographs}){
+ const box=create('div',undefined,'outputCounts'),table=create('table');
+ const header=table.createTHead().insertRow(),body=table.createTBody();
+ for(const title of ['Particles','Matching micrographs']){
+  const cell=create('th',title);cell.scope='col';header.append(cell);
+ }
+ for(const [name,count] of Object.entries(counts)){
+  const fields=micrographs?.[name];
+  if(!Number.isInteger(fields)||fields<0||fields>Math.min(count,data.images.length)||(!fields&&count))
+   throw new Error('The preview is missing matching micrograph counts. Reload before exporting.');
+  const row=body.insertRow();
+  row.insertCell().append(pair(name,num(count)));
+  row.insertCell().append(pair('micrographs_'+name,num(fields)));
+ }
+ box.append(table);
+ return box;
+}
+function confirmJob(plan,mask,saved){
+ const selected=mask!==undefined;
+ const outputs=outputCounts(plan);
+ const warning=create('div',undefined,'jobWarning');warning.setAttribute('role','alert');
+ dialog('Create External job in '+plan.workspace+'?',exportScope(),
+  create('h3',selected?'Selected particles':'Reviewed groups'),outputs,
+  create('p',selected?'Only the selected rows will be exported, including any rejected or undecided picks. Your decisions stay unchanged.':
+    'Unreviewed particles in this review go to undecided.'+(classes.length?' Each review class is also included in accepted.':'')),
+  create('p','Each micrograph appears once per matching output. '+originalRows),
+  create('p','The job log will show sample crops beside their marked micrographs.'),warning);
+ action('Back',()=>{
+  exportDialog();$('jobWorkspace').value=plan.workspace;
+  $(selected?'jobSelected':'jobGroups').click();
+ });
+ const run=action('Create job',async()=>{
+  if(!current())return;
+  checkExport=null;run.disabled=true;$('actions').replaceChildren(create('span','Publishing and verifying outputs…'));
+  $('close').hidden=true;$('dialog').oncancel=e=>e.preventDefault();
+  try{const r=await api('publish',{ticket:plan.ticket});
+   dialog('Export verified',create('p','CryoSPARC '+r.job+' in '+plan.workspace+' is complete.'));action('Done',closeDialog,true)}
+  catch(e){dialog('Check the workspace',create('p',e.message),create('p','Check for an existing job before trying again.'))}
+  finally{$('close').hidden=false;$('dialog').oncancel=null}
+ },true);
+ function current(){
+  if(saved!==change||saved!==savedChange||(selected&&mask!==selectedMask())){
+   run.disabled=true;warning.textContent='Review or selection changed. Go back and preview this job again.';
+  }
+  return !run.disabled&&run.isConnected&&$('dialog').open;
+ }
+ checkExport=current;current();
 }
 function exportDialog(){
  const doc=documentState(), counts=[0,0,0,...classes.map(()=>0)];
  for(const v of labels){counts[v<0?1:v>0?0:2]++;if(v>1)counts[v+1]++}
- dialog('Export review',create('p',data.name+'  ·  '+num(n)+' particles'),
-  ...['Accepted','Rejected','Undecided',...classes.map(t=>'↳ Accepted / '+t)].map((t,i)=>pair(t,num(counts[i]))));
+ if(data.connected){
+  dialog('Export review',exportScope());
+  jobEditor(counts);
+ }else dialog('Export review',data.livePreview?exportScope():create('p',data.name+'  ·  '+num(n)+' particles'),
+   ...['Accepted','Rejected','Undecided',...classes.map(t=>'↳ Accepted / '+t)].map((t,i)=>pair(t,num(counts[i]))));
  if(Object.keys(centers).length)$('body').append(create('p','Session JSON saves your new centers. CSV includes X and Y shifts in Å from the initial review positions. '+(data.starName?'STAR':'CryoSPARC')+' subsets retain their original coordinates.'));
  if(scoreSettings&&!scoresCurrent())$('body').append(create('p','Previous scores are omitted because centers, examples or settings changed. Run Find similar again to include scores.'));
  const input=create('input');input.type='file';input.accept='.json';input.hidden=true;
@@ -1277,30 +1500,8 @@ function exportDialog(){
   return;
  }
  if(!data.connected){
-  $('body').append(create('p',data.livePreview?'This preview reads real CryoSPARC particles. Publication is disabled for a limited set of micrographs. Open the complete source to create an External job.':'Local preview. These decisions stay outside CryoSPARC. Open the original particle job in connected mode to publish its UID-matched subsets.'));
-  return;
+  $('body').append(create('p',data.livePreview?'This CryoSPARC review is read only. Relaunch without --read-only to enable job export.':'Local preview. These decisions stay outside CryoSPARC. Open the original particle job in connected mode to publish its UID-matched subsets.'));
  }
- const workspace=create('input');workspace.placeholder='W1';workspace.setAttribute('aria-label','Destination workspace');
- const line=create('label');line.append('Destination workspace',workspace);$('body').append(line);
- const prepare=action('Preview job',async()=>{
-  prepare.disabled=true;
-  try{
-   if(!/^[Ww]?[1-9][0-9]*$/.test(workspace.value.trim()))throw new Error('Enter a workspace such as W1.');
-   queueSave();await writing;if(change!==savedChange)throw new Error('Save your review before publishing.');
-   const plan=await api('prepare',{workspace:workspace.value.trim()});
-   dialog('Create External job in '+plan.workspace+'?',create('p','Source: '+data.name+' · Original particle rows and metadata will be preserved.'),
-    ...Object.entries(plan.counts).map(([name,count])=>pair(name,num(count))));
-   action('Cancel',closeDialog);
-   const run=action('Create job',async()=>{
-    run.disabled=true;$('actions').replaceChildren(create('span','Publishing and verifying outputs…'));
-    $('close').hidden=true;$('dialog').oncancel=e=>e.preventDefault();
-    try{const r=await api('publish',{ticket:plan.ticket});
-     dialog('Export verified',create('p','CryoSPARC '+r.job+' in '+plan.workspace+' is complete.'));action('Done',closeDialog,true)}
-    catch(e){dialog('Check the workspace',create('p',e.message),create('p','Check for an existing job before trying again.'))}
-    finally{$('close').hidden=false;$('dialog').oncancel=null}
-   },true);
-  }finally{prepare.disabled=false}
- },true);
 }
 function help(){
  dialog('Review shortcuts',...[
@@ -1365,12 +1566,13 @@ on('direction',()=>{direction*=-1;return rebuild()});
 $('sort').onchange=()=>{sortKey=$('sort').value;direction=sortKey===orderKey?1:-1;if(!filter)$('metric').value=sortKey;return rebuild()};
 document.querySelectorAll('[data-tab]').forEach(t=>t.onclick=()=>{tab=t.dataset.tab;return rebuild()});
 document.querySelectorAll('[data-kind]').forEach(b=>{
- b.hidden=!data.sources.includes(b.dataset.kind);b.onclick=()=>{source=b.dataset.kind;flip=false;renderDisplay()};
+ b.hidden=!data.sources.includes(b.dataset.kind);b.onclick=()=>switchView(b.dataset.kind);
 });
 $('size').oninput=()=>{layout();reveal(focus)};
 $('scale').oninput=updateCropWidth;
+$('contrast').oninput=updateContrast;
 for(const k of ['scale','contrast','lp'])$(k).onchange=renderDisplay;
-on('resetview',()=>{$('size').value=128;$('scale').value=1.5;$('lp').value=0;$('contrast').value=1;renderDisplay()});
+on('resetview',()=>{$('size').value=128;$('scale').value=1.5;$('lp').value=0;$('contrast').value=1;$('showClass2d').checked=true;renderDisplay()});
 on('positive',()=>mark(chosen,1));on('negative',()=>mark(chosen,-1));
 on('resetmarks',()=>{if(positive.length+negative.length)mark(positive.concat(negative),0);dropScore();return rebuild(true)});
 on('rank',async()=>{
@@ -1382,7 +1584,7 @@ on('rank',async()=>{
 on('accept',()=>decide(1));on('reject',()=>decide(-1));on('unset',()=>decide(0));
 on('undo',()=>historyStep(true));on('redo',()=>historyStep(false));
 $('assign').onchange=()=>{const choice=$('assign').value;$('assign').value='';if(choice==='new')newClass();else if(choice)decide(+choice)};
-function stopFlip(){if(flip){flip=false;renderDisplay()}}
+function stopFlip(){if(flip)switchView(source)}
 window.addEventListener('blur',stopFlip);window.addEventListener('keyup',e=>{if(e.code==='Space')stopFlip()});
 window.addEventListener('keydown',e=>{
  if(switching||!ready)return;
@@ -1396,7 +1598,7 @@ window.addEventListener('keydown',e=>{
   if(key==='a'){e.preventDefault();chooseRange(1,rows.length)}
   return;
  }
- if(e.code==='Space'&&data.sources.length>1){e.preventDefault();if(!flip){flip=true;renderDisplay()}return}
+ if(e.code==='Space'&&data.sources.length>1){e.preventDefault();if(!flip)switchView(source,true);return}
  const step={arrowleft:-1,arrowright:1,arrowup:-columns,arrowdown:columns}[key];
  if(step){e.preventDefault();choose(rows[Math.max(0,Math.min(rows.length-1,rankAt[focus]+step))],e.shiftKey);return}
  const shortcut={a:'accept',x:'reject',u:'unset',p:'positive',n:'negative',h:'markers','?':'help',enter:'rank',escape:'deselect'}[key];
@@ -1418,7 +1620,9 @@ async function start(){
  data.fields.forEach((field,i)=>byField[field].push(i));
  $('examples').hidden=!Object.keys(data.presets||{}).length;
  $('dataset').textContent=data.name;$('dataset').title=data.name;
- $('mode').textContent=data.starName?'RELION · STAR':data.connected?'CryoSPARC':data.livePreview?'CryoSPARC · read only':'Local preview';$('saved').textContent=offline?'Browser session':'Saved';
+ $('mode').textContent=data.starName?'RELION · STAR':data.connected||data.livePreview?
+   'CryoSPARC'+(data.limitedFields!=null?' · limited':'')+(data.livePreview?' · read only':''):'Local preview';
+ $('saved').textContent=offline?'Browser session':'Saved';
  const imageOptions=data.sources.map(k=>[k,visibleType(k)]);
  setOptions('source',imageOptions,data.initialKind||source);
  setOptions('statsSource',imageOptions,data.initialStats||'raw');
@@ -1434,6 +1638,8 @@ async function start(){
   }catch{say('Could not restore this review. You can load a session JSON from Export.')}
  }else restore(data.doc);
  savedCenters=centerKey;
+ $('classOption').hidden=offline||!data.class2D;
+ $('showClass2d').onchange=inspect;
  if(data.positionModes?.length){
   setOptions('positions',data.positionModes.map(key=>[key,modeNames[key]]),alignment);
   $('positionsPanel').hidden=false;$('positions').onchange=switchPositions;

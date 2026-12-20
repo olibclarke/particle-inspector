@@ -9,12 +9,14 @@ from queue import Queue
 from tempfile import TemporaryDirectory
 from threading import Event, Lock
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
+import mrcfile
 import numpy as np
 from PIL import Image
 
-from inspector_images import Images, checked_center, load_preview, variable_metrics
+from inspector_images import Images, _class_crop, checked_center, load_preview, variable_metrics
+from cs_bridge import ClassStack
 from teach_display import render
 
 
@@ -54,6 +56,64 @@ def fixture():
 
 
 class ImageTests(unittest.TestCase):
+    def test_class_stack_fetches_one_file_and_recovers_after_it_disappears(self):
+        data = np.arange(3*16*16, dtype='f').reshape(3, 16, 16)
+        with TemporaryDirectory() as root:
+            def download(name, target):
+                self.assertEqual(name, 'job/classes.mrc')
+                with mrcfile.new(target, data=data):
+                    pass
+            project = Mock(dir=root, download_file=Mock(side_effect=download))
+            read = ClassStack(project, None)
+            first = dict(file='job/classes.mrc', native_shape=[16, 16], idx=1)
+            np.testing.assert_array_equal(read(first), data[1])
+            np.testing.assert_array_equal(read(dict(first, idx=2)), data[2])
+            with self.assertRaisesRegex(ValueError, 'index'):
+                read(dict(first, idx=5))
+            project.download_file.assert_called_once()
+            cached = project.download_file.call_args.args[1]
+            cached.unlink()
+            with self.assertRaises(OSError):
+                read(first)
+            np.testing.assert_array_equal(read(first), data[1])
+            self.assertEqual(project.download_file.call_count, 2)
+
+    def test_class_pose_sign_and_pixel_size(self):
+        # A class landmark 10 Å to the right rotates up by 90 degrees.
+        plane = np.zeros((41, 41), dtype='f')
+        plane[20, 25] = 1
+        for pose, offset, loc in [(0, (0, 0), (32, 42)),
+                                  (np.pi / 2, (0, 0), (22, 32)),
+                                  (np.pi / 2, (4, -2), (24, 28)),
+                                  (-np.pi / 2, (0, 0), (42, 32))]:
+            tile = _class_crop(plane, pose, offset, pixel=2., width_A=65., side=65)
+            self.assertEqual(np.unravel_index(tile.argmax(), tile.shape), loc)
+            self.assertEqual(tile[0, 0], 0.)
+
+    def test_class_reference_tracks_the_crop_without_double_shifting(self):
+        src, reads = fixture()
+        y, x = np.indices((65, 65))
+        plane = np.exp(-((x-32)**2+(y-32)**2)/30.).astype('f')
+        info = dict(file='classes.mrc', idx=14, native_shape=[65, 65], native_psize_A=1.)
+        assignment = dict(class_id=14, pose=1., shift_A=[8., -4.], info=info)
+        seen = []
+        src.update(class2d=lambda i: assignment, class_origins=src['xy'],
+                   read_class=lambda info: seen.append(info) or plane)
+        images = Images(src)
+        # Field 1 is sampled at 2 Å/px. The current crop width is 64 Å.
+        current = src['xy'][1]
+        aligned = current - [4., -2.]
+        def centroid(center):
+            _, png = images.class_average(1, 1., center)
+            weights = np.maximum(127. - decode(png), 0.)
+            return np.average(np.indices(weights.shape).reshape(2, -1), axis=1, weights=weights.ravel())
+        np.testing.assert_allclose(centroid(current), [143.5, 95.5], atol=.25)
+        src['positions'] = {'2D': src['xy'] - [4., -2.]}
+        np.testing.assert_allclose(centroid(aligned), [127.5, 127.5], atol=.25)
+        np.testing.assert_allclose(centroid(aligned + [1., 3.]), [103.5, 119.5], atol=.25)
+        self.assertEqual(seen, [info])
+        self.assertEqual(reads, [])
+
     @contextmanager
     def hold_reads(self, kind, n):
         """Block each source read until released, observing requests in queue order."""
