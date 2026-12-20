@@ -1,0 +1,145 @@
+# Particle Inspector guide
+
+Use Python 3.11 or 3.12 on macOS or Linux. From the source directory, create a virtual environment and install the dependencies.
+
+```sh
+python3.11 -m venv .venv
+source .venv/bin/activate
+python -m pip install -r requirements.txt
+python particle_inspector.py --help
+```
+
+The runnable ZIP uses the same dependencies. Substitute `python Particle_Inspector.zip` for `python particle_inspector.py` in the commands below. Standalone ZIP users can install the base packages with `python -m pip install 'numpy>=1.26' 'scipy>=1.11' 'Pillow>=10' 'mrcfile>=1.5,<2'`.
+
+## CryoSPARC
+
+Install the `cryosparc-tools` release matching your v5 server's minor version. For instance, a 5.1 server uses `python -m pip install 'cryosparc-tools~=5.1.0'`. Use an existing SDK session or add `--login` to sign in through the official CLI. An explicit `--instance-info PATH` or an existing `~/instance_info.json` supplies connection settings instead. Keep credentials out of the repository.
+
+```sh
+python particle_inspector.py P1 J12:particles J3:exposures \
+  --diameter 180 --denoised J4:exposures --preview-fields 32 --open
+```
+
+Replace the IDs with completed jobs from one project. The exposure output must contain the aligned micrographs. Omit `--denoised` if you have no separate denoising job. You can supply job IDs alone and choose among compatible outputs in the terminal. Use `--project-dir` for a different local mount of the project. Otherwise the app can fetch missing project files via CryoSPARC.
+
+- `--preview-fields N` keeps every source pick on the first N matching, occupied fields and disables publication. The app still reads particle metadata across the source. A full review loads additional available particle columns.
+- `--metrics J20:particles` joins scalar scores by particle UID. This can include scores calculated by a separate particle analysis job. Unmatched values remain blank.
+- `--alignment 2D` or `--alignment 3D` sets the starting coordinates. **Centers** lets you switch among available views. A shifted view subtracts that alignment's shift times its own pixel size from stored coordinates. Use **Raw coordinates** if the shifts were already incorporated. A manual edit takes priority until you reset it.
+- **Overlays** adds picks from another job on shared micrographs. Each comparison has its own visibility, color and coordinates. Dashed circles mark comparisons. Counts refer to shared fields, without matching individual picks. Only the primary particles enter scoring, edits and export. Repeat `--overlay J15:particles` with different jobs to preload comparisons.
+
+### Remote access
+
+Run the app on the machine with access to the data. Omit `--open` there. On a private workstation, forward the default port with `ssh -N -L 18894:127.0.0.1:18894 user@host` and open [the local address](http://127.0.0.1:18894/). The app has no user login of its own. A loopback port can be reached by other accounts on the same host.
+
+On a shared server, use a private Unix socket. In the remote terminal, run the following with your input arguments.
+
+```sh
+mkdir -p -m 700 "$HOME/.particle-inspector"
+python particle_inspector.py P1 J12:particles J3:exposures --diameter 180 \
+  --preview-fields 32 --socket "$HOME/.particle-inspector/review.sock" --port 18894
+```
+
+From the client, run `ssh -N -L 127.0.0.1:18894:/home/user/.particle-inspector/review.sock user@host`, substituting the actual absolute socket path and account. The local port must match `--port`. Keep the server and tunnel open until you finish.
+
+## RELION
+
+```sh
+python particle_inspector.py --star Select/job012/particles.star \
+  --project-dir . --diameter 180 --open
+```
+
+Use an ordinary legacy particle loop or a `data_particles` block with `data_optics`. The required columns are `_rlnMicrographName`, `_rlnCoordinateX` and `_rlnCoordinateY`. Each micrograph must be readable as a single-plane MRC or MRCS. Multiline STAR values are unsupported. Relative micrograph paths are usually relative to the RELION project root.
+
+Inspector reads micrograph sampling from the metadata, including original pixel size times binning, then checks the MRC header and legacy detector metadata if needed. `--micrograph-pixel-size 1.25` overrides **all fields** in Å/px. Use micrograph sampling here, which can differ from extracted particle sampling.
+
+Stored X/Y coordinates are the default. `--apply-origins` subtracts the RELION X/Y origins for review. Legacy pixel origins require the extracted image sampling. Avoid applying shifts twice.
+
+If `_rlnClassNumber` is present, open **Classes**. Shift-click to isolate a class and click other classes to include them. Class colors link the gallery, enlarged crop and micrograph. The yellow highlight marks the selection. **Assign review class** assigns your own decision independently.
+
+## Review and search
+
+| Action | Control |
+| --- | --- |
+| Select, extend, toggle | Click, Shift-click, ⌘/Ctrl-click |
+| Move or extend selection | Arrow keys, Shift + arrows |
+| Select filtered particles | ⌘/Ctrl + A or enter first and last ranks |
+| Add examples or counterexamples | P or N |
+| Rank particles | **Find similar** or Enter from the gallery |
+| Accept, reject, undecided | A, X, U |
+| Undo or redo | ⌘/Ctrl + Z or ⌘/Ctrl + Shift + Z |
+| Inspect a field | Double-click a tile, drag the background to pan, scroll to zoom, H to toggle picks |
+| Compare original and denoised | Hold Space in the gallery |
+| Move one pick | Click the enlarged crop or drag the pick on the micrograph. Escape cancels a drag |
+
+Examples teach the search what to retrieve. For example, to isolate overlaps, mark overlaps with P and well-separated particles with N. Inspect both sides of a possible cutoff before making a decision. A review class counts as an acceptance. Bulk decisions show a sample for confirmation.
+
+During a longer search, the gallery updates with up to 120 top hits so far, excluding the examples. **Hold order** keeps that group in place while scoring continues. Changes to the examples affect the next search. The completed ranking includes the examples unless you hide them under **Filter**.
+
+**Find similar** has two independent image selectors. **Similarity** uses denoised micrographs when available and otherwise uses originals. **Statistics** defaults to originals for all eight image measurements. Both use the same diameter and particle centers. Changing **Statistics** updates active plots, sorting and filters while keeping the NCC scores. Rerun **Find similar** after changing the similarity source, diameter, centers or examples.
+
+**Display** controls the viewing source, crop width, contrast and Gaussian low-pass. These settings leave scores and measurements unchanged.
+
+## Measurements
+
+Open **Plots** while statistics are running and choose an image measurement such as **Background SD**. The plot fills in as batches arrive. Try **Peak contrast (σ)** on the second axis to see how the two measurements vary together. The count distinguishes particles still pending from measured particles with missing values. Early results come from the first micrographs processed and may differ from the full dataset.
+
+Click the first histogram bar and **Shift-click** the last to filter the gallery. Both bars are included. Shift-click again to move the endpoint, or click without Shift to start a new range. You can also drag across bars or box a region in **X–Y scatter**.
+
+Your numeric bounds stay fixed as the axes rescale. Newly measured particles inside the bounds join the gallery automatically. **Select matches** selects the current matches, including offscreen rows. Later arrivals stay unselected until you select them. To select the entire range, click **Select matches** once the pending count disappears.
+
+Closing the plot retains its range. **Clear range** removes just that restriction. Manually entered bounds are inclusive. Histogram bins include their left edge and the last bin includes its right edge.
+
+Density and Pearson correlation use finite pairs in the current tab and filters before the plot range is applied. A dense cell can represent many particles. Click to inspect a nearby particle. Missing values sort last.
+
+Inspector lists source metadata only when at least two distinct finite values occur across the loaded particles. Narrowing a selection leaves that list unchanged. Original STAR rows and CryoSPARC particle metadata are preserved on export.
+
+Geometry uses the primary picks on each micrograph, including hidden or rejected picks. Changing coordinates refreshes the affected geometry. **Neighbors within 1 diameter** counts other picks within the **input** diameter, including coincident picks. The radius stays fixed when tuning the scoring diameter.
+
+Image measurements use a 96 × 96 crop spanning 1.5 scoring diameters. D below means the **scoring** diameter. The first three differences use the input polarity, so reversing contrast reverses their signs.
+
+| Measurement | How to read it |
+| --- | --- |
+| Interior, shell and background differences | Differences between mean intensities in radial bands of 0–0.30 D, 0.38–0.50 D and 0.57–0.70 D, divided by background SD. Positive means the first region is brighter. |
+| Background SD | Variation in the outer annulus in input intensity units. High values can indicate neighbors or uneven background. |
+| Signal offset (% D) | Distance from the pick to the centroid of absolute contrast, as a percentage of D. A large offset suggests an asymmetric crop. Inspect before recentering. |
+| Outer signal fraction | Fraction of absolute contrast at radii 0.50–0.70 D. Larger values mean more signal lies outside the nominal particle. |
+| Gradient coherence | Directional agreement of image gradients, from 0 to 1. High values can indicate a straight edge or an elongated particle. |
+| Peak contrast (σ) | Largest absolute departure from the local background mean in smoothed background SD units. A high value can indicate a compact feature or unusually quiet background. |
+
+The last four metrics reuse the Gaussian-smoothed search image sampled on a 32 × 32 grid. They use a disk of radius 0.70 D and a 0.57–0.70 D background annulus. Absolute contrast is the magnitude of the deviation from the annular mean. The SD denominators have a floor of 10% of the corresponding overall SD. Uniform crops return zero. Off-image pixels are filled with the in-field mean during scoring. Check **Edge distance (Å)**, compare similar views and inspect the micrograph before treating an outlier as contamination. No metric automatically rejects particles.
+
+Rotational normalized cross-correlation (NCC) searches 64 angles without translation. A regularized fit combines up to 64 examples and counterexamples. Similarity gives a relative ordering and can fall outside 0–1.
+
+## Saving and exporting
+
+The app autosaves decisions, classes, examples, scoring settings and manual centers on the host running Python. New datasets use `~/.particle-inspector`. Reopen the same inputs and launch settings to resume. `--review-name NAME` creates an independent review initialized from the default one, if present. Undo history, plot filters and temporary coordinate switches belong to the tab.
+
+**Upgrading an existing review.** If a dataset already has a folder in `~/.particle-curator`, Inspector reuses its decisions and feature cache in place. If the dataset exists in both locations, `~/.particle-inspector` takes priority. An explicit `--data PATH` always takes precedence. Keep review folders private.
+
+- **Session JSON** backs up a review for the identical source rows. **Decisions CSV** lists all rows in input order with loaded metrics. Check **Include image measurements in CSV** to compute and include all eight image measurements, even if you have not run a search. Import long UIDs as text in spreadsheets. After center edits, `review_dx_A` and `review_dy_A` measure shifts from the launch coordinates, positive right and down. Stale similarity values are omitted.
+- **Selected STAR** writes the selected rows in input order with original metadata, coordinates, image references and optics. To export all accepted rows, clear filters, open **Accepted** and select all.
+- **CryoSPARC** publication requires the full source. Enter a workspace in **Export**, choose **Preview job**, check counts and then **Create job**. This creates one External job with accepted, rejected and undecided subsets plus any review classes. Publication checks the source again and verifies output rows. Check the workspace before retrying a failed export. Publication has been tested with simulated controllers only.
+
+Both particle subset formats preserve the source coordinates. Use the session or CSV for manual center edits. The app performs no re-extraction.
+
+## Troubleshooting
+
+- **No crops**. Confirm the micrograph paths are readable on the host running Python. Pass `--project-dir` to resolve a relocated project. If coordinates look shifted, check pixel sampling and whether alignment shifts were already applied.
+- **Another server edited this review**. Download **Session JSON** first. Reopen the inputs in one server or launch a new review name. Import the JSON only if you intend to replace that review.
+- **Port in use**. A local launch with `--port 0 --open` selects a free port.
+
+## Performance and checks
+
+**Background preparation.** Inspector prepares similarity descriptors first, then starts the eight image statistics automatically. If both selectors use the same micrographs, one pass prepares both. The progress bars under **Find similar** show which source is being read and how many particles are ready. **Pause** and **Resume** control the background work. Plots can use completed batches while the calculation runs. Sorting or filtering by an image measurement outside Plots and requesting all measurements for CSV require complete columns.
+
+Run Python close to the micrographs. Reading full-size originals can take several minutes on large stacks. Inspector caches about 106 MB per 100,000 particles per image source, diameter and coordinate mode. **Retry** resumes a failed pass without discarding a completed one.
+
+**Startup options.** For a new review, set `--score-on` and `--stats-on` independently to `raw` or `denoised`. Saved choices take priority. Older reviews keep their similarity source and start with original-image statistics. Use `--no-precompute` to start paused. Explicit searches and measurement requests still compute missing descriptors.
+
+**CPU workers.** The server starts with **4 workers**. Choose **8 workers** beside **Find similar** or add `--workers 8` at launch if the machine has spare cores and memory. Changes take effect as batches finish and apply to every tab on that server until it stops. Switching preserves the current progress, existing descriptors and review decisions. Extra workers help most when preparing denoised images. Original micrographs have a separate limit of two simultaneous reads. Gallery requests take priority over queued descriptor reads.
+
+**Gallery.** Each request carries up to 16 thumbnails. Visible crops take priority. After scrolling settles, Inspector fetches up to two more rows in the direction of travel. Each tab keeps recent thumbnails (up to 96 MiB or 8,192 PNGs) and micrographs (up to 192 MiB or 96 decoded images). Reloading clears these caches. The server separately caches raw planes, filtered views and PNGs with a combined limit of 576 MiB, or 832 MiB for a limited CryoSPARC preview. These limits apply to cached image data only.
+
+**Transfers.** Large numeric columns, coordinates and similarity scores travel in binary. The browser sends edits by source row, so sorting and filtering do not change their meaning. A contiguous selection can use a single range. For scattered edits the browser can send a bitmap and a decision byte per changed particle. The server still writes a complete review atomically after each save. Session JSON and CSV exports retain their usual formats.
+
+Run `python -m unittest discover` from the source directory. Node.js enables the JavaScript scoring and binary format checks. For browser checks, install Google Chrome and `python -m pip install playwright`, then run the `check_*.py` scripts from the public source. They use generated fixtures without a CryoSPARC account. `python build_release.py` writes `dist/Particle_Inspector.zip`.

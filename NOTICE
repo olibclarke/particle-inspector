@@ -1,0 +1,15 @@
+Particle Inspector
+
+Source code is distributed under the GNU Affero General Public License,
+version 3 only. See LICENSE for the terms.
+
+Portions of the CryoSPARC reader and sign-in flow, image rendering, coordinate
+conversion, ranking and interface are adapted from Live Picker.
+https://github.com/olibclarke/live-picker
+
+cs_bridge.py, picker_login.py, teach_display.py and teach_import.py are
+adapted from the Live Picker sources at a71517e. They have been reduced to
+the routines used here and adjusted for the standalone application.
+
+The recordings in docs/ show real cryo-EM data. They are documentation
+illustrations. No rights to the underlying experimental dataset are granted.

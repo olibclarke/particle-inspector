@@ -1,0 +1,176 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Particle Inspector</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32' fill='none' stroke='%23b9d9eb' stroke-width='3'%3E%3Ccircle cx='10' cy='9' r='5.5'/%3E%3Ccircle cx='23' cy='13' r='5.5'/%3E%3Ccircle cx='12' cy='23' r='5.5'/%3E%3C/svg%3E">
+<style>/* STYLE */</style>
+</head>
+<body>
+<header>
+  <div class="brand"><svg width="28" height="28" viewBox="0 0 32 32" fill="none" stroke="currentColor" stroke-width="2.4"><circle cx="10" cy="9" r="5.5"/><circle cx="23" cy="13" r="5.5"/><circle cx="12" cy="23" r="5.5"/><circle cx="12" cy="23" r="1.75" fill="currentColor"/></svg>Particle Inspector</div>
+  <span id="dataset"></span><span class="chip" id="mode"></span><div class="space"></div>
+  <button id="examples" hidden>Try examples</button><span id="saved" role="status"></span><button id="help" title="Keyboard shortcuts (?)" aria-label="Keyboard shortcuts">?</button>
+  <button class="action" id="export">Export <span aria-hidden="true">↗</span></button>
+</header>
+<main>
+<section id="gallery">
+  <div id="galleryTools">
+  <div class="bar tabs" id="tabs">
+    <button data-tab="all" class="active">All <b></b></button>
+    <button data-tab="yes"><i class="dot yes"></i>Accepted <b></b></button>
+    <button data-tab="no"><i class="dot no"></i>Rejected <b></b></button>
+    <button data-tab="maybe"><i class="dot"></i>Undecided <b></b></button>
+    <div class="space"></div>
+    <button id="display" aria-expanded="false" aria-controls="displays" title="Display controls">Display <span>▾</span></button>
+  </div>
+  <div class="bar sortbar">
+    <label for="sort">Sort</label><select id="sort" aria-label="Sort particles"></select>
+    <button id="direction" title="Reverse sort order">↑</button>
+    <button id="filter" aria-controls="filters" aria-expanded="false">Filter <span>▾</span></button>
+    <button id="plots" aria-expanded="false" aria-controls="plotPanel" title="Explore particle metadata">
+      <svg width="15" height="15" viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M1 8h2.5v6H1zm4-6h2.5v12H5zm4 3h2.5v9H9zm4 5h2v4h-2z"/></svg> Plots
+    </button>
+    <button id="relionClasses" hidden aria-controls="relionPanel" aria-expanded="false" title="Filter by imported RELION class">Classes</button>
+    <button id="overlays" hidden>Overlays</button>
+    <button id="selectall" title="Select all matching particles">Select all</button>
+    <div class="space"></div>
+    <div class="seg" id="views"><button data-kind="raw">Original</button><button data-kind="denoised">Denoised</button></div>
+  </div>
+  <section id="overlayPanel" hidden aria-label="Compare particle sets"></section>
+  <section id="relionPanel" hidden aria-label="RELION class filter">
+    <div class="bar">
+      <strong>RELION classes</strong>
+      <button id="relionAll" title="Show every imported class">All</button>
+      <button id="relionNone" title="Hide every imported class">None</button>
+      <span class="quiet">Shift-click to isolate</span>
+      <span class="space"></span>
+      <label><input type="checkbox" checked id="classColors"> Class colors</label>
+      <button id="relionClose" aria-label="Collapse RELION classes">×</button>
+    </div>
+    <div id="relionChoices" role="group" aria-label="Show classes"></div>
+  </section>
+  <div class="bar shelf" id="displays" hidden>
+    <label>Tile <input type="range" id="size" min="76" max="228" step="4" value="128"></label>
+    <label>Crop <input type="range" id="scale" min="0.8" max="3" step=".1" value="1.5"> <output id="width"></output></label>
+    <label>Contrast <input type="range" id="contrast" min=".4" max="2.5" step=".1" value="1"></label>
+    <label>Low-pass <select id="lp"></select></label><button id="resetview">Reset</button>
+  </div>
+  <div class="bar shelf" id="filters" hidden>
+    <label>Metric <select id="metric"></select></label>
+    <input aria-label="Minimum" placeholder="Min" type="number" id="min" step="any">
+    <input aria-label="Maximum" placeholder="Max" type="number" id="max" step="any">
+    <select id="classfilter" aria-label="Filter by class"></select>
+    <label><input type="checkbox" id="skipmarks"> Hide examples</label>
+    <button id="apply">Apply</button><button id="clearfilter">Reset</button>
+  </div>
+  <section id="plotPanel" aria-label="Particle metadata plots" hidden>
+    <div class="bar plotTools">
+      <div class="seg"><button id="histogram" class="active" aria-pressed="true">Histogram</button><button id="scatter" aria-pressed="false">X–Y scatter</button></div>
+      <label>X <select id="plotX" aria-label="X parameter"></select></label>
+      <label id="plotYLabel" hidden>Y <select id="plotY" aria-label="Y parameter"></select></label>
+      <label id="binsLabel">Bins <select id="plotBins"><option value="0">Auto</option><option>12</option><option>24</option><option>48</option><option>96</option></select></label>
+      <span class="space"></span><button id="plotClose" title="Collapse plots" aria-label="Collapse plots">×</button>
+    </div>
+    <div class="bar plotInfo"><span id="plotStats"></span><span class="space"></span><span id="plotDensity" hidden>Low <i></i> High density</span><span id="plotFocus"></span></div>
+    <div id="plotArea">
+      <canvas id="plotCanvas" tabindex="-1" aria-label="Metadata distribution. Drag to filter or enter bounds below. In a histogram, click the first bin and Shift-click the last."></canvas>
+      <canvas id="plotOverlay" aria-hidden="true"></canvas>
+      <div id="plotTip" hidden></div>
+    </div>
+    <div class="bar plotTools plotFoot">
+      <span class="plotLimits">X <input id="plotXMin" type="number" step="any" placeholder="Min" aria-label="X minimum"><span id="plotXJoin">–</span><input id="plotXMax" type="number" step="any" placeholder="Max" aria-label="X maximum"></span>
+      <span class="plotLimits" id="plotYLimits" hidden>Y <input id="plotYMin" type="number" step="any" placeholder="Min" aria-label="Y minimum">–<input id="plotYMax" type="number" step="any" placeholder="Max" aria-label="Y maximum"></span>
+      <button id="plotApply">Apply</button><button id="plotClear">Clear range</button>
+      <span class="space"></span><span id="plotHint" role="status"></span>
+      <button id="plotSelect" disabled>Select matches</button>
+    </div>
+  </section>
+  </div>
+  <div id="searchProgress" hidden>
+    <div class="bar">
+      <strong id="searchStage"></strong>
+      <progress id="searchBar" aria-labelledby="searchStage"></progress>
+      <span id="searchCount"></span>
+    </div>
+  </div>
+  <div id="result" hidden><span id="summary"></span><div class="space"></div>
+    <button id="dropBrush" hidden>Clear range</button>
+    <button id="holdResults" hidden title="Keep these hits in place while scoring continues">Hold order</button>
+    <button id="clearresult">Clear</button>
+  </div>
+  <div id="scroll" tabindex="0" aria-label="Particle gallery">
+    <div id="tiles"></div>
+    <div id="empty" hidden>No particles match. <button id="allagain">Show all</button></div>
+  </div>
+  <div id="range" class="bar"><span id="rangeinfo"></span>
+    <div id="tileLoad" class="bar" hidden><progress id="tileBar" aria-label="Loading particle crops"></progress><span id="tileCount"></span></div>
+    <div class="space"></div>
+    <span>Ranks</span><input type="number" aria-label="First rank" id="lo" min="1" value="1"><span>–</span><input type="number" aria-label="Last rank" id="hi" min="1" value="50"><button id="selectrange">Select range</button>
+  </div>
+</section>
+<aside>
+  <div class="bar context"><h2>Micrograph</h2><span id="fieldcount"></span><div class="space"></div>
+    <button id="markers" aria-pressed="true" title="Toggle pick markers (H)">Picks</button>
+    <button id="zoomout" aria-label="Zoom out">−</button><button id="zoomin" aria-label="Zoom in">+</button><button id="fit">Fit</button>
+  </div>
+  <div class="bar" id="positionsPanel" hidden>
+    <label>Centers <select id="positions" title="Coordinates for the primary gallery, micrograph and scoring"></select></label>
+    <span class="quiet" id="positionNote" role="status"></span>
+  </div>
+  <div id="viewport"><canvas id="field"></canvas><span id="fieldhint" hidden>Loading…</span></div>
+  <div id="filename"></div>
+  <div class="bar" id="inspect"><div id="magnify"></div>
+    <div id="particleinfo"><div id="details"></div>
+      <div id="centeredit" hidden><span id="centerhint"></span><button id="resetcenter" hidden>Reset center</button></div>
+    </div>
+  </div>
+  <div id="teach">
+   <div class="bar" id="searchHeading"><h2>Find similar</h2><span class="quiet">Rotational NCC</span><div class="space"></div>
+    <select id="workers" hidden aria-label="Descriptor workers" title="CPU workers for this server. Use 8 when spare cores are available. Original micrographs use at most two simultaneous reads.">
+     <option value="4">4 workers</option><option value="8">8 workers</option>
+    </select>
+    <button id="resetmarks">Clear</button>
+   </div>
+   <div class="bar" id="analysiscontrols">
+    <label title="Micrographs used for similarity ranking">Similarity<select id="source"></select></label>
+    <label title="Micrographs used for the eight image measurements">Statistics<select id="statsSource"></select></label>
+    <label title="Shared particle diameter for similarity and image statistics">Diameter (Å)<span id="diameterbox"></span></label>
+   </div>
+   <div id="precompute" hidden>
+    <div id="prepStage" class="prepStage">
+     <span id="prepLabel"></span><span id="prepCount"></span>
+     <progress id="prepBar" aria-label="Background descriptor preparation"></progress>
+    </div>
+    <div id="statsStage" class="prepStage" hidden>
+     <span id="statsLabel"></span><span id="statsCount"></span>
+     <progress id="statsBar" aria-label="Background image statistics"></progress>
+    </div>
+    <button id="prepAction">Pause</button>
+   </div>
+   <div class="examples"><button id="positive" title="Use selected particles as examples (P)">+ Example</button><div class="film" id="pos"></div><b id="npos"></b></div>
+   <div class="examples"><button id="negative" title="Use as counterexamples (N)">− Counterexample</button><div class="film" id="neg"></div><b id="nneg"></b></div>
+   <div class="bar"><label><input type="checkbox" checked id="feedback"> Use counterexamples</label><div class="space"></div><button class="action" id="rank">Find similar <span>↵</span></button></div>
+   <div id="ranknote" role="status"></div>
+  </div>
+</aside>
+</main>
+<footer>
+  <strong id="selection"></strong><button id="deselect">Clear</button><div class="divider"></div>
+  <button id="accept" class="accept"><b>✓</b> Accept <kbd>A</kbd></button>
+  <button id="reject" class="reject"><b>×</b> Reject <kbd>X</kbd></button>
+  <button id="unset">Undecided <kbd>U</kbd></button>
+  <select id="assign" aria-label="Assign class"></select>
+  <div class="space"></div><button id="undo">↶ Undo</button><button id="redo">↷ Redo</button>
+</footer>
+<dialog id="dialog" aria-labelledby="title"><div class="bar"><h2 id="title"></h2><div class="space"></div><button class="plain" id="close" aria-label="Close">×</button></div><div id="body"></div><div class="bar" id="actions"></div></dialog>
+<div id="toast" hidden role="alert"></div>
+<script type="application/json" id="data">/* DATA */</script>
+<script>/* MATH */</script>
+<script>/* PLOTS */</script>
+<script>/* OVERLAYS */</script>
+<script>/* WIRE */</script>
+<script>/* THUMBS */</script>
+<script>/* CLIENT */</script>
+</body></html>

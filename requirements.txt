@@ -1,0 +1,5 @@
+# Also install cryosparc-tools matching your server minor version for connected use.
+numpy>=1.26
+scipy>=1.11
+Pillow>=10
+mrcfile>=1.5,<2
