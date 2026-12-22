@@ -21,7 +21,7 @@ REPOSITORY = APP + (
     'README.md', 'build_release.py', '.gitignore', '.github/workflows/test.yml',
     'test_app.py', 'test_class2d.py', 'check_class2d.py', 'check_export.py',
     'test_choices.py', 'test_hub.py', 'check_chooser.py',
-    'test_cuda.py', 'test_cuda_prep.py', 'check_worker.py', 'check_display.py',
+    'test_cuda.py', 'test_cuda_prep.py', 'check_worker.py', 'check_display.py', 'check_combinations.py',
     'test_unusable.py', 'check_unusable.py',
     'test_inspector_bridge.py', 'test_inspector_features.py',
     'test_inspector_images.py', 'test_inspector_rank.py', 'test_inspector_relion.py',

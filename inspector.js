@@ -297,7 +297,8 @@ function validD(d){return Number.isFinite(d)&&d>=data.diameter*.1&&d<=data.diame
 function diameter(){const d=+$('diameter').value;return validD(d)?d:data.diameter}
 function bankKey(kind=$('source').value){return kind+'/'+diameter()+(alignment?'/'+alignment:'')}
 function statsKey(){return bankKey($('statsSource').value)}
-function usesRadial(){return data.radial.includes(sortKey)||data.radial.includes(filter?.key)||data.radial.some(plots.uses)}
+function galleryUsesMeasurements(){return data.radial.includes(sortKey)||data.radial.includes(filter?.key)}
+function usesRadial(){return galleryUsesMeasurements()||data.radial.some(plots.uses)}
 function view(){return flip?(source==='denoised'?'raw':'denoised'):source}
 function settings(){return {kind:$('source').value,diameter:diameter(),alignment,positive:[...positive],negative:$('feedback').checked?[...negative]:[]}}
 function scoresCurrent(){
@@ -390,8 +391,10 @@ function refreshStats(){
     positive.length?'Click an example thumbnail to remove it. Decisions stay separate.':'Select particles and press P to add examples. N adds counterexamples.';
  }
  plots.sync();
- $('result').hidden=!streaming&&!filter&&!plots.range&&!relion?.filtered&&!meta[scoreKey]&&tab==='all';
- $('clearresult').hidden=streaming;
+ const measuring=galleryUsesMeasurements()&&plots.measurementNote();
+ const clearable=filter||plots.range||relion?.filtered||meta[scoreKey]||tab!=='all';
+ $('result').hidden=!measuring&&!streaming&&!clearable;
+ $('clearresult').hidden=streaming||!clearable;
  $('holdResults').hidden=!streaming;
  const terms=[];
  if(streaming){
@@ -420,6 +423,7 @@ function refreshStats(){
    num(ids.length)+' of '+num(relion.all.length)+' RELION classes');
  }
  if(plots.range)terms.push(plots.summary());
+ if(measuring)terms.push(measuring);
  if(!streaming||rows.length!==live.scores.size)terms.push(num(rows.length)+' shown');
  $('summary').textContent=terms.join('   ·   ');
 }
@@ -488,15 +492,19 @@ async function changeWorkers(){
  }
 }
 function showPreparation(prefix,name,step,diameter){
- const {state,kind,done,total}=step,bar=$(prefix+'Bar');
+ const {state,kind,total}=step,bar=$(prefix+'Bar');
+ // A foreground request in another tab can advance the statistics cache
+ // while the background counter stays at the point where it yielded.
+ const measuring=state==='searching'&&kind===$('statsSource').value&&usesRadial();
+ const done=measuring?Math.max(step.done,plots.available()):step.done;
  const ready=state==='ready';
  $(prefix+'Label').textContent=({
   ready:'✓ '+name+' ready',waiting:name,queued:'Starting '+name.toLowerCase(),
-  preparing:name+' · '+visibleType(kind),searching:'Searching',paused:name+' paused',error:name+' failed'
+  preparing:name+' · '+visibleType(kind),searching:measuring?'Measuring '+visibleType(kind):'Searching',paused:name+' paused',error:name+' failed'
  })[state];
  $(prefix+'Stage').title=visibleType(kind)+' · '+diameter+' Å · '+num(done)+' of '+num(total)+' particles';
  bar.max=total;bar.value=done;
- bar.hidden=ready||state==='waiting'||state==='searching';
+ bar.hidden=ready||state==='waiting'||state==='searching'&&!measuring;
  $(prefix+'Count').textContent=ready?'':state==='waiting'?'After descriptors':
   num(done)+' / '+num(total)+' · '+Math.floor(100*done/total)+'%';
 }
@@ -525,7 +533,7 @@ async function watchPreparation(){
   const failure=state==='error'&&next.error?visibleType(next.kind)+' · '+next.error:'';
   if($('prepFailure').textContent!==failure)$('prepFailure').textContent=failure;
   prepKey=bankKey();prepStatsKey=statsKey();statsReady=statistics.state==='ready';
-  plots.advance(statistics.done);
+  plots.advance(statistics.done,state==='searching'||status.foreground,status.paused);
   showPreparation('prep',shared?'Descriptors and statistics':'Descriptors',status,diameter);
   $('statsStage').hidden=shared;
   if(!shared)showPreparation('stats','Statistics',statistics,diameter);
@@ -543,7 +551,7 @@ async function watchPreparation(){
   };
  }
  // Idle tabs only need to detect changes made by another review window.
- const active=matches&&['queued','preparing'].includes(next.state);
+ const active=matches&&(status.foreground||['queued','preparing','searching'].includes(next.state));
  prepTimer=setTimeout(watchPreparation,active&&!document.hidden?1100:8000);
 }
 let selectionVersion=0;
@@ -668,6 +676,7 @@ async function analyze(doRank){
   refreshStats();watchPreparation();
  }
 }
+const loadingColumns=new Map();
 async function getMetric(key){
  if(!key||key===orderKey)return;
  if(data.radial.includes(key)){
@@ -679,11 +688,22 @@ async function getMetric(key){
   }
   return;
  }
- if(!meta[key])meta[key]=await api('column?key='+encodeURIComponent(key));
+ if(meta[key]||key===scoreKey&&live?.scores)return;
+ // Rapid changes can request the same metadata for sort, filter and axes
+ // before its first reply. Share the transfer and keep newer geometry.
+ if(!loadingColumns.has(key)){
+  loadingColumns.set(key,api('column?key='+encodeURIComponent(key))
+   .then(values=>{meta[key]??=values}).finally(()=>loadingColumns.delete(key)));
+ }
+ await loadingColumns.get(key);
+}
+function galleryColumn(key){
+ if(!data.radial.includes(key))return meta[key];
+ return plots.column(key)??(radialKey===statsKey()?metricData[key]:undefined);
 }
 function val(key,i){
  if(key===scoreKey&&live?.scores)return live.scores.get(i);
- return key===orderKey?i+1:(meta[key]||metricData[key])?.[i];
+ return key===orderKey?i+1:galleryColumn(key)?.[i];
 }
 let galleryMask=null;
 function queryRows(ids,plotOnly=false){
@@ -693,7 +713,7 @@ function queryRows(ids,plotOnly=false){
                    plot?.kx,plot?.ky,range?.kx,range?.ky]){
   if(!key||key===orderKey||columns.has(key))continue;
   const col=ids&&key===scoreKey?Object.fromEntries(live.scores):
-   plots.column(key)??meta[key]??metricData[key];
+   galleryColumn(key);
   if(col)columns.set(key,col);
  }
  return galleryWorker.run({n,ids,plotOnly,plot,range,columns,tab,filter,orderKey,sortKey,direction,
@@ -734,8 +754,7 @@ async function rebuild(keep=false){
  rebuilding=true;plots.setPending();
  $('selectall').disabled=$('selectrange').disabled=true;
  try{
-  await getMetric(sortKey);await getMetric(filter?.key);
-  if(stamp===version)await plots.prepare(stamp);
+  await plots.prepare(stamp);
   if(stamp!==version)return;
   if(live?.scores)return showHits(keep,false);
   await updateRows(keep,{selectionAtStart});
@@ -746,8 +765,8 @@ async function rebuild(keep=false){
   }
  }
 }
-async function updateRows(keep,{incremental=false,current=()=>true,selectionAtStart}){
- const stamp=version,plotOnly=incremental&&!plots.range;
+async function updateRows(keep,{incremental=false,current=()=>true,selectionAtStart,reset=false}){
+ const stamp=version,plotOnly=incremental&&!plots.range&&!galleryUsesMeasurements();
  const result=await queryRows(null,plotOnly);
  while(!incremental&&plotPressed&&stamp===version)await plotPressed.done;
  // A live ranking can replace an in-flight gallery rebuild without changing
@@ -761,6 +780,10 @@ async function updateRows(keep,{incremental=false,current=()=>true,selectionAtSt
  if(incremental){
   // Select matches is a snapshot. New arrivals may join the gallery but
   // must never silently join a user's selection or a bulk decision.
+  if(reset){
+   retainSelection();
+   if(rankAt[focus]<0)focus=anchor=chosen[Symbol.iterator]().next().value??rows[0]??focus;
+  }
   if(rankAt[topRow]>=0){
    const shift=Math.floor(rankAt[topRow]/columns)-previousTop;
    scroll.scrollTop+=shift*pitch/scrollScale;
@@ -780,7 +803,7 @@ async function updateRows(keep,{incremental=false,current=()=>true,selectionAtSt
  refreshStats();
  if(offline){invalidate();if(keep)reveal(focus)}
  else reorder(keep&&!incremental);
- if(!incremental)inspect();
+ if(!incremental||galleryUsesMeasurements())inspect();
  return true;
 }
 function clearFilter(){
@@ -1471,14 +1494,19 @@ async function downloadStar(ids){
 async function csv(includeMeasurements){
  await writing;
  // Fetch the selected measurement bank independently of the last search.
- if(includeMeasurements&&data.radial.length)await getMetric(data.radial[0]);
+ if(includeMeasurements&&data.radial.length&&radialKey!==statsKey()){
+  await getMetric(data.radial[0]);
+  // Export can finish a partial bank while the dialog holds its redraw.
+  // Refresh the visible order and range without growing the selection.
+  if(usesRadial()&&!rebuilding&&!live)await updateRows(true,{incremental:true});
+ }
  const q=x=>'"'+String(typeof x==='number'&&!Number.isFinite(x)?'':x??'').replaceAll('"','""')+'"';
  const order=new Set([sortKey,...Object.keys(meta)]);order.delete(orderKey);
  if(data.partialClasses)order.delete(classKey);
  if(!scoresCurrent())order.delete(scoreKey);
  if(includeMeasurements&&radialKey===statsKey())for(const key of Object.keys(metricData))order.add(key);
  else for(const key of data.radial)order.delete(key);
- const keys=[...order];
+ const keys=[...order],columns=keys.map(galleryColumn);
  const shifts=Object.keys(centers).length?['review_dx_A','review_dy_A']:[];
  // A complete review with measurements can exceed the browser's maximum
  // string length. Encode bounded batches and let Blob concatenate the bytes.
@@ -1487,7 +1515,7 @@ async function csv(includeMeasurements){
  for(let i=0;i<n;i++){
   const im=data.images[data.fields[i]],delta=shifts.map((_,j)=>centers[i]?(centers[i][j]-launchXY[i][j])*im.psize_A:0);
   lines.push([i+1,data.uids[i],im.uid,labels[i]>0?'accepted':labels[i]<0?'rejected':'undecided',
-   classes[labels[i]-2]||'',positive.includes(i)?'positive':negative.includes(i)?'negative':'',...delta,...keys.map(key=>val(key,i))].map(q).join(','));
+   classes[labels[i]-2]||'',positive.includes(i)?'positive':negative.includes(i)?'negative':'',...delta,...columns.map(column=>column?.[i])].map(q).join(','));
   if(lines.length===8192||i===n-1){
    parts.push(new Blob(['\n',lines.join('\n')]));
    lines.length=0;
@@ -1711,7 +1739,7 @@ on('display',()=>{$('displays').hidden=!$('displays').hidden;$('display').classL
 on('filter',()=>{$('filters').hidden=!$('filters').hidden;$('filter').setAttribute('aria-expanded',String(!$('filters').hidden));refreshStats()});
 on('apply',()=>{
  if(!$('min').reportValidity()||!$('max').reportValidity())return;
- if(busy&&data.radial.includes($('metric').value)&&radialKey!==statsKey())
+ if(busy&&data.radial.includes($('metric').value)&&!plots.available())
   return say('These measurements will be available after scoring.');
  valueRange();return rebuild();
 });

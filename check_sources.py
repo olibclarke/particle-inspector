@@ -46,7 +46,32 @@ def brush_partial_plots(page):
     return page.evaluate("plots.range")
 
 
-def check_background(page, app):
+def guard_analysis(page, errors):
+    # Plots and sorting should read committed batches, even while paused.
+    def reject(route):
+        errors.append('Plot or sort requested a blocking analysis')
+        route.abort()
+
+    page.route('**/analysis', reject)
+    return reject
+
+
+def sorted_metadata_histogram(page, gradient):
+    # A statistics sort may change gallery order but never the population
+    # of a plot whose own column is complete.
+    page.wait_for_function("""ids => !busy && !rebuilding && plots.frame &&
+        rows.join(',') === ids.join(',') &&
+        plots.x?.counts?.reduce((a,b) => a+b, 0) === n""",
+        arg=np.argsort(-gradient, kind='stable').tolist())
+    assert page.input_value('#sort') == 'Gradient coherence'
+    values = page.evaluate('data.uids.map((_,i) => val(sortKey,i))')
+    np.testing.assert_allclose(np.asarray(values, dtype=float), gradient, atol=1e-6)
+    assert page.input_value('#plotX') == 'alignments3D/alpha'
+    assert page.evaluate('[plots.x.min, plots.x.max]') == [10, 60]
+    assert '6 plotted' in page.inner_text('#plotStats')
+
+
+def check_background(page, app, *, image_sort=False):
     # Let the first three rows commit, then hold the second statistics batch
     # while the browser explores partial plots and pauses the worker.
     release = Event()
@@ -54,16 +79,11 @@ def check_background(page, app):
     raw_batches = 0
     errors = []
     page.on('pageerror', lambda exc: errors.append(str(exc)))
-
-    def guard_analysis(route):
-        # A foreground analysis would wait on the very worker held by this test.
-        if not release.is_set():
-            errors.append('Plot requested a blocking analysis')
-            route.abort()
-        else:
-            route.fallback()
-
-    page.route('**/analysis', guard_analysis)
+    guard_analysis(page, errors)
+    if image_sort:
+        _, metrics = pc.ncc.describe(crops(range(6), 'raw'))
+        gradient = metrics['Gradient coherence']
+        partial = np.where(app.src['fields'] == 0, gradient, np.nan)
 
     def gated_crops(rows, kind, **kwargs):
         nonlocal raw_batches
@@ -81,23 +101,50 @@ def check_background(page, app):
                 $('statsBar').value === 3 && $('statsBar').max === 6""")
             assert page.locator('#statsBar').is_visible()
             assert '3' in page.inner_text('#statsCount')
-            bounds = brush_partial_plots(page)
+            if image_sort:
+                # A slow first measurement reply must not block the metadata plot.
+                held = []
+                page.route('**/measurements', lambda route: held.append(route), times=1)
+                with page.expect_request('**/measurements'):
+                    page.select_option('#sort', 'Gradient coherence')
+                page.click('#plots')
+                page.select_option('#plotX', 'alignments3D/alpha')
+                sorted_metadata_histogram(page, np.full_like(gradient, np.nan))
+                held.pop().fallback()
+                sorted_metadata_histogram(page, partial)
+                # Keep an unmeasured row selected as its rank changes.
+                page.click('.tile[data-row="0"]')
+            else:
+                bounds = brush_partial_plots(page)
             assert page.inner_text('#prepAction') == 'Pause'
             page.click('#prepAction')
             page.wait_for_function("$('prepAction').textContent === 'Resume'")
             assert app.preparation.status()['paused']
             assert app.preparation.status()['statistics']['done'] == 3
-            release.set()
+            if image_sort:
+                page.wait_for_function("$('summary').textContent.includes('Resume to continue')")
+            else:
+                release.set()
             page.click('#prepAction')
+            if image_sort:
+                # Keep the last batch blocked until the paused message clears.
+                page.wait_for_function("""$('prepAction').textContent === 'Pause' &&
+                    $('summary').textContent.includes('3 pending') &&
+                    !$('summary').textContent.includes('Resume to continue')""")
+                release.set()
             page.wait_for_function("$('statsLabel').textContent.includes('ready')")
             status = app.preparation.status()
             assert not status['paused'] and status['state'] == status['statistics']['state'] == 'ready'
             assert status['statistics']['done'] == 6
-            # Row 4 falls inside the existing box. It should join the gallery,
-            # but not the selection that the user made before it was measured.
-            page.wait_for_function("rows.join(',') === '1,2,4,5'")
-            assert page.evaluate("plots.range") == bounds
-            assert page.evaluate("[...chosen]") == [1, 2, 5]
+            if image_sort:
+                sorted_metadata_histogram(page, gradient)
+                assert page.evaluate('[...chosen]') == [0]
+            else:
+                # Row 4 falls inside the existing box. It should join the gallery,
+                # but not the selection that the user made before it was measured.
+                page.wait_for_function("rows.join(',') === '1,2,4,5'")
+                assert page.evaluate("plots.range") == bounds
+                assert page.evaluate("[...chosen]") == [1, 2, 5]
             assert not errors, errors
             assert app.rev == 0
         finally:
@@ -105,10 +152,51 @@ def check_background(page, app):
             app.preparation.close()
 
 
-def check(page, server):
+def decisions_csv(page):
+    page.click('#export')
+    page.check('.exportMetrics input')
+    with page.expect_download() as event:
+        page.get_by_role('button', name='Decisions CSV').click()
+    with event.value.path().open(encoding='utf-8') as file:
+        return list(csv.DictReader(file))
+
+
+def check_paused_export(page, app):
     errors = []
     page.on('pageerror', lambda exc: errors.append(str(exc)))
-    app = server.app
+    reject = guard_analysis(page, errors)
+    page.goto('https://inspector.invalid/')
+    page.wait_for_function('ready && !rebuilding')
+    page.select_option('#sort', 'Gradient coherence')
+    page.click('#plots')
+    page.select_option('#plotX', 'Background SD')
+    page.wait_for_function("""!rebuilding && $('plotStats').textContent.includes('6 pending') &&
+        $('summary').textContent.includes('Resume to continue')""")
+    page.click('.tile[data-row="1"]')
+    page.click('.tile[data-row="3"]', modifiers=['Shift'])
+    assert page.evaluate('[...chosen]') == [1, 2, 3]
+
+    # Only this explicit export may complete the measurements while paused.
+    page.unroute('**/analysis', reject)
+    rows = decisions_csv(page)
+    page.click('#close')
+    _, metrics = pc.ncc.describe(app.images.crops(range(6), 'raw'))
+    for key in ('Gradient coherence', 'Background SD'):
+        np.testing.assert_allclose([float(row[key]) for row in rows], metrics[key], atol=1e-6)
+    page.wait_for_function("""ids => !busy && !rebuilding && rows.join(',') === ids.join(',') &&
+        plots.x?.counts?.reduce((a,b) => a+b,0) === n""",
+        arg=np.argsort(-metrics['Gradient coherence'], kind='stable').tolist())
+    sd = metrics['Background SD']
+    np.testing.assert_allclose(page.evaluate('[plots.x.min, plots.x.max]'), [sd.min(), sd.max()], atol=1e-6)
+    assert 'pending' not in page.text_content('#summary')
+    assert page.evaluate('[...chosen]') == [1, 2, 3]
+    assert app.preparation.status()['paused'] and app.rev == 0
+    assert not errors, errors
+
+
+def check(page, app):
+    errors = []
+    page.on('pageerror', lambda exc: errors.append(str(exc)))
     scores, metrics = {}, {}
     for kind in app.src['sources']:
         crops = app.images.crops(range(len(app.src['uids'])), kind)
@@ -140,9 +228,18 @@ def check(page, server):
     page.evaluate('writing')
     page.click('#rank')
     ranking('denoised')
+    reject = guard_analysis(page, errors)
     page.click('#plots')
-    page.select_option('#plotX', 'Background SD')
+    with page.expect_response('**/measurements') as response:
+        page.select_option('#plotX', 'Background SD')
+    assert response.value.ok and app.preparation.status()['statistics']['done'] == 0
+    page.wait_for_function("""!busy && !rebuilding && $('plotStats').textContent.includes('6 pending')
+        && $('prepAction').textContent === 'Resume'""")
+    assert '0 plotted' in page.inner_text('#plotStats')
+    assert not errors, errors
+    page.click('#prepAction')
     histogram('raw')
+    page.unroute('**/analysis', reject)
     ranking('denoised')
 
     # Only the histogram changes. No extra search is needed.
@@ -164,12 +261,7 @@ def check(page, server):
     sources('raw', 'denoised')
     page.click('#rank')
     ranking('raw')
-    page.click('#export')
-    page.check('.exportMetrics input')
-    with page.expect_download() as event:
-        page.get_by_role('button', name='Decisions CSV').click()
-    with event.value.path().open(encoding='utf-8') as file:
-        rows = list(csv.DictReader(file))
+    rows = decisions_csv(page)
     for key, expected in dict(metrics['denoised'], Similarity=scores['raw']).items():
         np.testing.assert_allclose([float(row[key]) for row in rows], expected, atol=1e-6)
     assert not errors, errors
@@ -195,15 +287,22 @@ def main():
         page = context.new_page()
         check_background(page, server.app)
         page.close()
-        server.app = pc.App(src, directory)
+        metrics = {**src['metrics'], 'alignments3D/alpha': np.arange(10, 61, 10)}
+        server.app = pc.App(dict(src, identity='background-sort', metrics=metrics), directory)
         page = context.new_page()
-        server.app.start_preparation(paused=True)
-        try:
-            check(page, server)
-        finally:
-            server.app.preparation.close()
-            browser.close()
-    print('Statistics progress, incremental plots and selection, pause/resume, independent NCC and measurements, reload and CSV passed.')
+        check_background(page, server.app, image_sort=True)
+        page.close()
+        for source, scenario in ((dict(src, identity='paused-export'), check_paused_export), (src, check)):
+            server.app = pc.App(source, directory)
+            page = context.new_page()
+            server.app.start_preparation(paused=True)
+            try:
+                scenario(page, server.app)
+            finally:
+                server.app.preparation.close()
+                page.close()
+        browser.close()
+    print('Statistics progress, incremental sorting, plots and selection, pause/resume, independent NCC and measurements, reload and CSV passed.')
 
 
 if __name__ == '__main__':

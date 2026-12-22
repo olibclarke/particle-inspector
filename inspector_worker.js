@@ -134,7 +134,9 @@ function galleryComputation(q,cache){
   }else{
    cache.order=cache.col=null;
    rows.sort((a,b)=>{
-    const x=col[a],y=col[b],mx=x==null||Number.isNaN(x),my=y==null||Number.isNaN(y);
+    // Sparse arrays have holes, transferred columns encode those as
+    // Infinity. Keep pending and missing rows last in either direction.
+    const x=col[a],y=col[b],mx=x==null||!Number.isFinite(+x),my=y==null||!Number.isFinite(+y);
     return mx?(my?a-b:1):my?-1:direction*(x-y)||a-b;
    });
    // A full permutation can service later brushes without sorting again.

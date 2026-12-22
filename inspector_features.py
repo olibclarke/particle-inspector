@@ -487,6 +487,10 @@ class Preparation:
             result = progress(self.descriptors)
             result.update(diameter=self.diameter, workers=self.features.images.workers,
                           paused=self.paused, statistics=progress(self.statistics))
+            # A CSV export can publish measurements while preparation is
+            # paused, or while the statistics pass still says "waiting".
+            if self.foreground:
+                result['foreground'] = True
             if self.features.src.get('alignment'):
                 result['alignment'] = self.features.src['alignment']
             return result

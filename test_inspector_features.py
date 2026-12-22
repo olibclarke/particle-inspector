@@ -437,6 +437,7 @@ class PreparationTests(FeatureFixture):
         self.start_read()
         self.worker.begin_search()
         self.assertEqual(self.worker.status()['state'], 'searching')
+        self.assertTrue(self.worker.status()['foreground'])
         started, streamed, progress = Event(), [], []
 
         def search():
@@ -454,6 +455,7 @@ class PreparationTests(FeatureFixture):
             vectors, _ = result.result(timeout=5)
         self.worker.end_search('raw', 40, True)
         self.assertEqual(self.worker.status()['state'], 'ready')
+        self.assertFalse(self.worker.status().get('foreground'))
         self.assertEqual(progress, [4, 8, 9])
         np.testing.assert_array_equal(np.concatenate([r for r, _ in streamed]), self.order)
         np.testing.assert_array_equal(np.concatenate([v for _, v in streamed]), vectors[self.order])

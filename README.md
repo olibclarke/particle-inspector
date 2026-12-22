@@ -23,7 +23,7 @@ For CryoSPARC particles with a linked [2D classification](GUIDE.md#assigned-2d-c
 
 ## Explore the measurements
 
-Open **Plots** to see a histogram or compare two measurements. Click a bin and Shift-click a second bin to select a range, or draw a rectangle on the scatter plot. The gallery updates as measurements arrive. **Select matches** selects the particles in range at that moment.
+Open **Plots** to see a histogram or compare two measurements. Click a bin and Shift-click a second bin to select a range, or draw a rectangle on the scatter plot. You can sort and filter while measurements arrive. Pending values sort last in either direction. **Select matches** selects the particles in range at that moment.
 
 <picture>
   <source media="(prefers-reduced-motion: reduce)" srcset="docs/ranges-still.webp">

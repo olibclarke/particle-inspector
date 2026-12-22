@@ -140,6 +140,22 @@ def check(browser, blocked):
                 break
             page.wait_for_timeout(25)
         assert review.held
+        # Sparse pending rows and a measured null belong at the end for
+        # both directions, including when Infinity encodes an unfilled slot.
+        page.select_option('#sort', 'Signal')
+        for direction in (-1, 1):
+            if direction == 1:
+                page.click('#direction')
+            page.wait_for_function('!rebuilding')
+            assert page.evaluate("""sign=>direction===sign && rows.every((i,j)=>{
+                if(rankAt[i]!==j)return false;
+                if(j>=16383)return i===(j===n-1?n-1:j-16383);
+                if(i<n-16384||i===n-1)return false;
+                const prev=rows[j-1];
+                return !j||sign*(i%10-prev%10)>0||i%10===prev%10&&i>prev;
+            })""", direction)
+        page.select_option('#sort', 'Value')
+        page.wait_for_function('!rebuilding')
         page.fill('#plotXMin', '3')
         page.fill('#plotXMax', '8')
         page.click('#plotApply')

@@ -10,8 +10,7 @@ function createPlots(){
  const visible=()=>!panel.hidden, axes=()=>[$('plotX').value,...(p.xy?[$('plotY').value]:[])];
  const clamp=(v,low,high)=>Math.min(high,Math.max(low,v));
  const numeric=(key,i)=>{
-  const column=partial?.values[key];
-  const v=column?column[i]:val(key,i);
+  const v=val(key,i);
   return typeof v==='boolean'?Number(v):v;
  };
  const nice=(v,digits=5)=>Number.isFinite(v)?String(+v.toPrecision(digits)):'—';
@@ -30,7 +29,7 @@ function createPlots(){
  const current=s=>s&&s.key===statsKey()&&s.centers===centerKey;
  const isReady=k=>k===orderKey||(k===scoreKey&&live?.scores)||
   (data.radial.includes(k)?radialKey===statsKey()&&!!metricData[k]||current(partial):!!meta[k]);
- p.uses=key=>(visible()||p.range)&&axes().includes(key);
+ p.uses=key=>visible()&&axes().includes(key)||p.range?.kx===key||p.range?.ky===key;
  p.options=keys=>{
   const x=$('plotX').value,y=$('plotY').value;
   const fallback=keys.includes('defocus_A')?'defocus_A':keys.find(k=>k!==orderKey)||orderKey;
@@ -40,10 +39,16 @@ function createPlots(){
   setOptions('plotX',keys,first);
   setOptions('plotY',keys,second);
  };
- // Only plots use the growing prefix. Sort, explicit filters and CSV export
- // continue to require complete columns. An empty slot means unmeasured,
- // while a server null is a measured row with a missing value.
+ // Plots, gallery sorting and filters share one growing set of columns.
+ // An empty slot is pending. A server null is a measured, missing value.
  p.discardMeasurements=()=>{clearTimeout(partial?.timer);partial=null};
+ p.available=()=>radialKey===statsKey()?n:current(partial)?partial.count:0;
+ p.measurementNote=()=>{
+  if(!current(partial)||partial.count===n)return '';
+  if(partial.failure)return partial.failure;
+  return num(n-partial.count)+' pending · '+visibleType($('statsSource').value)+
+   (partial.paused?' · Resume to continue':'');
+ };
  function measurementColumns(){
   const result=Object.create(null);
   for(const key of data.radial)result[key]=new Array(n);
@@ -61,65 +66,84 @@ function createPlots(){
     if(s!==partial||!current(s))return;
     if(batch.start!==s.count){
      if(batch.start!==0)throw new Error('Unexpected measurement offset.');
-     s.values=measurementColumns();s.count=0;s.changed=true;
+     s.values=measurementColumns();s.count=0;s.changed=s.reset=true;
     }
     for(const key of data.radial){
      const values=s.values[key],chunk=batch.metrics[key];
      galleryWorker.invalidate(key);
      for(let j=0;j<batch.rows.length;j++)values[batch.rows[j]]=chunk[j];
     }
-    s.count+=batch.rows.length;s.available=batch.done;s.paused=batch.paused;
-    if(batch.rows.length)s.changed=true;
+    s.count+=batch.rows.length;s.available=batch.done;
+    if(batch.rows.length||s.failure||s.paused===undefined&&batch.paused)s.changed=true;
+    s.paused??=batch.paused;
+    s.failure='';
    }).finally(()=>{s.reading=null});
   return s.reading;
  }
  function schedule(s,delay=0){
   clearTimeout(s.timer);
-  if(s===partial&&(s.changed||s.count<s.available))
+  if(s===partial&&(s.probe||s.changed||s.count<s.available))
    s.timer=setTimeout(()=>p.advance(s.available),delay);
  }
  // Load a small first batch for immediate interaction, then use larger bounded
  // reads. While catching up, coalesce redraws without sleeping between requests.
- p.advance=async done=>{
+ p.advance=async (done,foreground=false,paused)=>{
   const s=partial;
-  if(!current(s)||s.reading||s.updating||!data.radial.some(p.uses)||document.hidden)return;
+  if(!current(s)||!usesRadial()||document.hidden)return;
+  if(paused!==undefined&&paused!==s.paused){
+   s.paused=paused;
+   if(galleryUsesMeasurements())refreshStats();
+  }
+  if(s.errors>=3)return;
   s.available=Math.max(done,s.available);
-  const held=()=>!ready||busy||switching||rebuilding||pending||gesture||drag||plotPressed||$('dialog').open;
+  // Another tab's explicit calculation can publish new checkpoints while
+  // the background counter remains at the point it yielded the cache.
+  if(foreground&&s.count<n&&performance.now()-(s.probed??-Infinity)>2000)s.probe=true;
+  if(s.reading||s.updating)return;
+  const held=()=>!ready||busy||switching||rebuilding||gesture||drag||plotPressed||$('dialog').open;
   if(held()){schedule(s,200);return}
   s.updating=true;
   try{
-   if(s.count<s.available)await readBatch(s);
-   if(s!==partial||!current(s)||!data.radial.some(p.uses))return;
+   if(s.probe||s.count<s.available){
+    s.probe=false;s.probed=performance.now();
+    await readBatch(s);
+   }
+   if(s!==partial||!current(s)||!usesRadial())return;
    if(s.changed&&!held()&&(s.count===s.available||performance.now()-(s.painted??0)>=350)){
-    if(await updateRows(true,{incremental:true,current:()=>s===partial&&current(s)&&!held()})){
-     s.changed=false;s.painted=performance.now();finish(s);
+    if(await updateRows(true,{incremental:true,reset:s.reset,current:()=>s===partial&&current(s)&&!held()})){
+     s.changed=s.reset=false;s.painted=performance.now();finish(s);
     }
    }
+   s.errors=0;
    schedule(s,held()?200:0);
   }catch(e){
-   if(s===partial&&current(s))$('plotStats').textContent='Measurement update failed · Retrying…';
+   if(s===partial&&current(s)){
+    s.errors=(s.errors||0)+1;
+    s.failure=s.errors<3?'Measurement update failed · Retrying…':
+     'Measurement update failed · '+(e.message||'Reload the review.');
+    if(visible()&&axes().some(k=>data.radial.includes(k)))$('plotStats').textContent=s.failure;
+    if(galleryUsesMeasurements())refreshStats();
+    s.probe=true;
+    if(s.errors<3)schedule(s,2000);
+   }
   }finally{s.updating=false}
  };
  p.prepare=async stamp=>{
   if(partial&&(!current(partial)||radialKey===statsKey()))p.discardMeasurements();
-  if(!visible()&&!p.range)return;
-  const keys=axes(),measurement=keys.find(k=>data.radial.includes(k));
-  for(const key of keys){
-   if(stamp!==version)return;
-   if(!data.radial.includes(key)&&!isReady(key))await getMetric(key);
+  const keys=new Set([sortKey,filter?.key,p.range?.kx,p.range?.ky,...(visible()?axes():[])]);
+  const metadata=[...keys].filter(k=>k&&!data.radial.includes(k)&&!isReady(k));
+  const measurement=[...keys].find(k=>data.radial.includes(k));
+  if(measurement&&radialKey!==statsKey()&&data.precompute&&!offline){
+   // Render metadata immediately, even before the first measurement reply.
+   const s=partial??={key:statsKey(),centers:centerKey,values:measurementColumns(),count:0,available:0,probe:true};
+   if(s.errors>=3)s.errors=0;
+   if(!s.updating)schedule(s);
   }
-  if(stamp!==version||!measurement||radialKey===statsKey()||live)return;
-  if(!data.precompute||offline||radialLoad)return getMetric(measurement);
-  const s=partial??={key:statsKey(),centers:centerKey,values:measurementColumns(),count:0,available:0};
-  if(s.count===0)await readBatch(s);
-  if(stamp!==version||s!==partial||!current(s))return;
-  if(!s.count&&s.paused){
-   // Keep explicit, on-demand measurements for --no-precompute reviews.
-   p.discardMeasurements();return getMetric(measurement);
-  }
-  s.changed=false;finish(s);schedule(s);
+  await Promise.all(metadata.map(getMetric));
+  if(stamp===version&&measurement&&radialKey!==statsKey()&&!live&&(!data.precompute||offline))
+   await getMetric(measurement);
  };
- p.column=key=>partial?.values[key];
+ p.column=key=>current(partial)?partial.values[key]:undefined;
  p.request=()=>{
   const [kx,ky]=axes();
   if(!visible()||!isReady(kx)||ky&&!isReady(ky))return null;
@@ -192,7 +216,8 @@ function createPlots(){
   if(!sample||!sample.size){
    $('plotFocus').textContent='';
    p.frame=null;c.fillStyle=theme.muted;c.textAlign='center';
-   c.fillText(pending?'Loading values…':sample?.waiting?'Waiting for measurements…':
+   const waiting=sample?.waiting||data.radial.includes(filter?.key)&&p.measurementNote();
+   c.fillText(pending?'Loading values…':waiting?'Waiting for measurements…':
     sample?'No finite values in this group':'Could not load values',w/2,h/2);
    controls();return;
   }
@@ -474,7 +499,7 @@ function createPlots(){
  function toggle(){
   panel.hidden=visible();
   if(visible())return reload();
-  p.cancel();sample=hover=p.frame=null;tip.hidden=true;controls();
+  p.cancel();pending=false;sample=hover=p.frame=null;tip.hidden=true;controls();
  }
  on('plots',toggle);on('plotClose',toggle);
  p.redraw=draw;
