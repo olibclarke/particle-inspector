@@ -1,4 +1,5 @@
 """Coordinate, sampling, metadata and selection checks for RELION imports."""
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -199,6 +200,72 @@ class RelionTests(unittest.TestCase):
         self.assertIn('error', server.post('publish', 400))
         server.app = pc.App(test_app.fake_source(), self.root)
         self.assertIn('error', server.post('star', 400, rows=[0]))
+
+    def test_export_rechecks_selected_file_after_cached_read(self):
+        src = self.load()
+        server = test_app.AppTests()
+        server.app = pc.App(src, self.root)
+        images, features = server.app.images, server.app.features
+        images.tile(0, 'raw')
+        features.get('raw', 160.)
+        path = self.root / 'a.mrc'
+        original = path.stat()
+        replacement = self.root / 'replacement.mrc'
+        replacement.write_bytes((self.root / 'b.mrc').read_bytes())
+        os.utime(replacement, ns=(original.st_atime_ns, original.st_mtime_ns))
+        replacement.replace(path)
+        self.assertEqual(path.stat().st_mtime_ns, original.st_mtime_ns)
+        self.assertEqual(path.stat().st_size, original.st_size)
+        self.assertNotEqual(self.load()['identity'], src['identity'])
+        for read, args in [(src['read'], (0, 'raw')), (images.tile, (0, 'raw')),
+                           (features.get, ('raw', 160.)), (features.measurements, ('raw', 160., 0))]:
+            with self.subTest(read=read), self.assertRaisesRegex(ValueError, 'a.mrc changed'):
+                read(*args)
+        batch = images.tiles(dict(kind='raw', items=[[0], [1]], lp=0., contrast=1., scale=1.5))
+        self.assertEqual(batch[:4], bytes(4))
+        self.assertGreater(int.from_bytes(batch[4:8], 'little'), 0)
+        for rows in [[0, 1, 2], [2]]:
+            self.assertIn('a.mrc changed', server.post('star', 400, rows=rows)['error'])
+        # The last measurement belongs to b.mrc in field order. A change
+        # to a.mrc must not block independent reads or exports of b.mrc.
+        self.assertTrue(images.tile(1, 'raw'))
+        np.testing.assert_array_equal(features.measurements('raw', 160., 2)['rows'], [1])
+        self.assertEqual(server.post('star', rows=[1]), (OPTICS + HEADER + ROWS[1]).encode())
+        (self.root / 'b.mrc').unlink()
+        self.assertIn('b.mrc', server.post('star', 400, rows=[1])['error'])
+
+    def test_changed_checkpoint_prefix_is_not_replayed(self):
+        self.path.write_text(OPTICS + HEADER + ROWS[0] * 12 + ROWS[1])
+        src = self.load()
+        features = pc.App(src, self.root).features
+
+        def pause(rows, vectors):
+            self.assertTrue(0 < len(rows) < len(src['uids']))
+            raise InterruptedError('Pause after one batch')
+
+        with self.assertRaises(InterruptedError):
+            features.get('raw', 160., on_batch=pause)
+        reopened = pc.App(self.load(), self.root).features
+        self.assertGreater(reopened.available('raw', 160.), 0)
+        replacement = self.root / 'new.mrc'
+        replacement.write_bytes((self.root / 'b.mrc').read_bytes())
+        replacement.replace(self.root / 'a.mrc')
+        with self.assertRaisesRegex(ValueError, 'a.mrc changed'):
+            reopened.get('raw', 160., on_batch=lambda *_: self.fail('Replayed stale rows'))
+
+    def test_reassigned_duplicate_alias_invalidates_the_field(self):
+        alias = self.root / 'alias.mrc'
+        alias.symlink_to(self.root / 'a.mrc')
+        self.path.write_text(LOOP + 'a.mrc 70 80\nalias.mrc 40 20\n')
+        src = self.load()
+        self.assertEqual(len(src['images']), 1)
+        self.assertEqual(src['star'].subset([0, 1]), self.path.read_bytes())
+        alias.unlink()
+        alias.symlink_to(self.root / 'b.mrc')
+        with self.assertRaisesRegex(ValueError, 'alias.mrc changed'):
+            src['read'](0, 'raw')
+        with self.assertRaisesRegex(ValueError, 'alias.mrc changed'):
+            src['star'].subset([1])
 
 
 if __name__ == '__main__':

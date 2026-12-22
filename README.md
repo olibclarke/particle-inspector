@@ -17,6 +17,8 @@ Select a particle and press **P** to mark it as an example. Mark unwanted lookal
 
 Hold **Space** in the gallery to switch between original and denoised images. In **Display**, adjust contrast and Gaussian low-pass separately for each source. A local preview follows the sliders when available. Release to load the final images. Tile size and crop width stay linked.
 
+If a micrograph is [unusable](GUIDE.md#unavailable-images), Inspector keeps the picks and your decisions. You can still inspect the other image source when available.
+
 For CryoSPARC particles with a linked [2D classification](GUIDE.md#assigned-2d-class), select a particle to see its assigned class average rotated into the particle frame. Click the average to enlarge both images. Use **Centers** to check alignment shifts or **Overlays** to compare picking methods.
 
 ## Explore the measurements

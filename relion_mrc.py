@@ -1,5 +1,5 @@
 """Resolve RELION micrograph paths. Inspect headers now and bin pixels on demand."""
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from functools import lru_cache
 import math
 from numbers import Integral
@@ -13,10 +13,13 @@ from mrcfile.dtypes import HEADER_DTYPE
 from mrcfile.utils import byte_order_from_machine_stamp, data_dtype_from_header
 import numpy as np
 
+from inspector_pixels import check_pixels, check_range
+
 
 def _roots(star_path, project_dir):
     if project_dir is not None:
-        root = Path(project_dir).expanduser().resolve()
+        # Retain the user's path so a retargeted project alias is detected.
+        root = Path(project_dir).expanduser().absolute()
         if not root.is_dir():
             raise ValueError(f'RELION project directory does not exist: {root}')
         return [root]
@@ -36,6 +39,39 @@ def _stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
+def _open(reference):
+    # A file replaced with a FIFO must not block an image worker on open.
+    return open(reference, 'rb', buffering=0,
+                opener=lambda path, flags: os.open(path, flags | os.O_NONBLOCK))
+
+
+def _read_binned(stream, shape, dtype, factor):
+    """Read complete row groups. A concurrent truncation causes a short read,
+    never a process-level fault from accessing a truncated memory mapping.
+    """
+    h, w = shape
+    out = np.empty((h // factor, w // factor), dtype=np.float32)
+    rows = max(1, (8 << 20) // (w * factor * dtype.itemsize)) * factor
+    lo, hi = np.inf, -np.inf
+    for start in range(0, h, rows):
+        height = min(rows, h-start)
+        strip = np.fromfile(stream, dtype=dtype, count=height*w)
+        if strip.size != height*w:
+            raise EOFError('Truncated MRC data')
+        if factor == 1:
+            out[start:start+height] = strip.reshape(height, w)
+            continue
+        # Include the discarded bottom/right edge when testing native pixels.
+        lo = np.minimum(lo, np.minimum.reduce(strip, dtype=np.float32))
+        hi = np.maximum(hi, np.maximum.reduce(strip, dtype=np.float32))
+        n, m = height // factor, w // factor
+        if n:
+            bins = strip.reshape(height, w)[:n*factor, :m*factor].reshape(n, factor, m, factor)
+            with np.errstate(invalid='ignore', over='ignore'):
+                out[start//factor:start//factor+n] = bins.mean((1, 3), dtype=np.float32)
+    return out, ((float(lo), float(hi)) if factor > 1 else None)
+
+
 @dataclass(frozen=True)
 class Micrograph:
     path: Path
@@ -45,10 +81,30 @@ class Micrograph:
     _stamp: tuple
     _dtype: np.dtype
     _offset: int
+    _aliases: tuple = ()
 
     @property
     def identity(self):
         return f'{self.path}:{self._stamp}'
+
+    def with_alias(self, other):
+        """Rows with different job aliases may share one gallery field."""
+        if self.identity != other.identity:
+            raise ValueError(f'RELION micrograph changed while reading: {self.path}')
+        return replace(self, _aliases=(*self._aliases, other._reference, *other._aliases))
+
+    def _check(self, info, reference):
+        if _stamp(info) != self._stamp:
+            raise ValueError(f'RELION micrograph {reference.name} changed. Reopen the STAR file.')
+
+    def verify(self):
+        """Recheck the current path, even when no pixels need to be loaded."""
+        try:
+            for reference in (self._reference, *self._aliases):
+                self._check(reference.stat(), reference)
+        except OSError as exc:
+            raise ValueError(f'Cannot access RELION micrograph {reference.name}. '
+                             'Check the file and reopen the STAR file.') from exc
 
     def read(self, factor):
         """Return a private float32 plane, trimming incomplete bottom and right bins."""
@@ -56,28 +112,27 @@ class Micrograph:
                 or not 1 <= factor <= min(self.shape)):
             raise ValueError(f'Invalid binning factor for {self.path}')
         factor = int(factor)
-        with self._reference.open('rb') as stream:
-            # Use the checked descriptor for the mapping, including through job aliases.
-            def check():
-                if _stamp(os.fstat(stream.fileno())) != self._stamp:
-                    raise ValueError(f'RELION micrograph changed. Reopen the STAR file: {self.path}')
-            check()
-            plane = np.memmap(stream, dtype=self._dtype, mode='r', offset=self._offset,
-                               shape=self.shape)
-            if factor == 1:
-                result = np.array(plane, dtype=np.float32, copy=True)
-            else:
-                h, w = (side // factor for side in self.shape)
-                bins = np.asarray(plane[:h*factor, :w*factor]).reshape(h, factor, w, factor)
-                result = bins.mean((1, 3), dtype=np.float32)
-            check()
-            return result
+        try:
+            with _open(self._reference) as stream:
+                self._check(os.fstat(stream.fileno()), self._reference)
+                stream.seek(self._offset)
+                result, limits = _read_binned(stream, self.shape, self._dtype, factor)
+                self._check(os.fstat(stream.fileno()), self._reference)
+        except (OSError, EOFError) as exc:
+            raise ValueError(f'Cannot read RELION micrograph {self._reference.name}. '
+                             'Check for truncated or missing files.') from exc
+        # A symlink can be reassigned without changing the open descriptor.
+        # Source changes take precedence over skippable bad pixel values.
+        self.verify()
+        if limits is not None:
+            check_range(*limits, self.path.name)
+        check_pixels(result, self.path.name)
+        return result
 
 
 def _inspect(reference, path, info):
-    # Only the fixed MRC header is needed. Skip extended headers and map their
-    # following data block only upon the first crop or descriptor request.
-    with reference.open('rb', buffering=0) as stream:
+    # Read the fixed header only. Pixels remain on disk until the first crop.
+    with _open(reference) as stream:
         raw = stream.read(HEADER_DTYPE.itemsize)
         if _stamp(os.fstat(stream.fileno())) != _stamp(info):
             raise ValueError(f'RELION micrograph changed while reading: {path}')
@@ -138,7 +193,7 @@ def open_micrographs(names, star_path, project_dir=None):
         entry = Path(match[2] if match else name)
         if entry.suffix.lower() not in ('.mrc', '.mrcs'):
             raise ValueError(f'Expected an MRC micrograph in _rlnMicrographName: {name}')
-        matches = {}
+        matches, references = {}, []
         for parent, resolved in directories(entry.parent):
             path = resolved / entry.name
             try:
@@ -148,9 +203,13 @@ def open_micrographs(names, star_path, project_dir=None):
             if stat.S_ISREG(info.st_mode):
                 target = path.resolve() if path.is_symlink() else path
                 matches[(info.st_dev, info.st_ino)] = (parent / entry.name, target, info)
+                references.append(parent / entry.name)
         if not matches:
             raise ValueError(f'Missing RELION micrograph {name}. Check --project-dir and the STAR paths.')
         if len(matches) > 1:
             raise ValueError(f'Ambiguous RELION micrograph {name}. Specify --project-dir.')
-        images.append(_inspect(*next(iter(matches.values()))))
+        image = _inspect(*next(iter(matches.values())))
+        if len(references) > 1:
+            image = replace(image, _aliases=tuple(references[:-1]))
+        images.append(image)
     return images

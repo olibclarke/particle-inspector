@@ -1,4 +1,5 @@
 """Local, synthetic MRC micrographs for the RELION STAR input path."""
+import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
@@ -7,6 +8,8 @@ from unittest.mock import patch
 import mrcfile
 import numpy as np
 
+from inspector_pixels import UnusableImage
+import relion_mrc
 from relion_mrc import open_micrographs
 
 
@@ -35,7 +38,7 @@ class RelionMRCTests(unittest.TestCase):
         first = self.write(self.root / rel, self.pixels.astype(np.float16))
         second = self.write(self.star.parent / 'field.mrcs', self.pixels.astype(np.int16))
         third = self.write(self.root / 'other' / 'absolute.mrc', pixel=2.)
-        with patch('relion_mrc.np.memmap', side_effect=AssertionError('read pixels at startup')):
+        with patch('relion_mrc.np.fromfile', side_effect=AssertionError('read pixels at startup')):
             images = open_micrographs([rel, '1@field.mrcs', str(third)], self.star)
         self.assertEqual([row.path for row in images], [first, second, third])
         self.assertEqual([row.pixel for row in images], [1.25, 1.25, 2.])
@@ -52,6 +55,85 @@ class RelionMRCTests(unittest.TestCase):
             for factor in [0, -1, True, 1.5, 18]:
                 with self.assertRaises(ValueError):
                     row.read(factor)
+
+    def test_native_and_binned_pixels(self):
+        # One float32 step at the corner is not sufficient texture. A faint
+        # but real signal should pass even at a very small absolute scale.
+        flat = np.full_like(self.pixels, .1)
+        nearly_flat = flat.copy()
+        nearly_flat[-1, -1] = np.nextafter(flat[0, 0], np.float32(0))
+        checker = (np.indices(self.pixels.shape).sum(axis=0) % 2).astype(np.float32)
+        for name, data, reason in [('masked', flat, 'constant'),
+                                   ('roundoff', nearly_flat, 'near_constant'),
+                                   ('binned', checker, 'constant')]:
+            path = self.write(self.root / (name + '.mrc'), data)
+            image, = open_micrographs([path.name], self.star)
+            with self.assertRaises(UnusableImage) as error:
+                image.read(2)
+            self.assertEqual(error.exception.reason, reason)
+            self.assertIn(path.name, str(error.exception))
+        weak = self.pixels * np.float32(1e-26)
+        self.write(self.root / 'weak.mrc', weak)
+        image, = open_micrographs(['weak.mrc'], self.star)
+        np.testing.assert_array_equal(image.read(1), weak)
+        self.assertGreater(np.ptp(image.read(2)), 0)
+
+    def test_nonfinite_discarded_edge_is_still_reported(self):
+        for i, bad in enumerate([np.nan, np.inf, -np.inf]):
+            path = self.write(self.root / f'edge{i}.mrc')
+            with path.open('r+b') as handle:
+                handle.seek(-4, os.SEEK_END)
+                handle.write(np.float32(bad).tobytes())
+            image, = open_micrographs([path.name], self.star)
+            for factor in (1, 3):
+                with self.assertRaises(UnusableImage) as error:
+                    image.read(factor)
+                self.assertEqual(error.exception.reason, 'nonfinite')
+
+    def test_strip_reads_match_full_plane_averages(self):
+        pixels = np.random.default_rng(457).normal(size=(2049, 2051)).astype('f2')
+        self.write(self.root / 'large.mrc', pixels)
+        image, = open_micrographs(['large.mrc'], self.star)
+        with patch('relion_mrc.np.fromfile', wraps=np.fromfile) as reader:
+            actual = image.read(3)
+            self.assertGreater(reader.call_count, 1)
+        expected = pixels[:, :2049].reshape(683, 3, 683, 3).mean((1, 3), dtype=np.float32)
+        np.testing.assert_array_equal(actual, expected)
+
+    def test_recheck_open_file_and_project_alias_after_binning(self):
+        path = self.write(self.root / 'first/image.mrc')
+        self.write(self.root / 'second/image.mrc')
+        alias = self.root / 'current'
+        alias.symlink_to(path.parent, target_is_directory=True)
+        image, = open_micrographs(['image.mrc'], self.star, alias)
+        original = relion_mrc._read_binned
+
+        def change_alias(*args):
+            result = original(*args)
+            alias.unlink()
+            alias.symlink_to(self.root / 'second', target_is_directory=True)
+            return result
+
+        with patch('relion_mrc._read_binned', change_alias), self.assertRaisesRegex(ValueError, 'changed'):
+            image.read(3)
+
+        def edit(*args):
+            result = original(*args)
+            stamp = path.stat()
+            os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns + 10**9))
+            return result
+
+        image, = open_micrographs([str(path)], self.star)
+        with patch('relion_mrc._read_binned', edit), self.assertRaisesRegex(ValueError, 'changed'):
+            image.read(3)
+
+    def test_short_read_is_structural(self):
+        path = self.write(self.root / 'shortread.mrc')
+        image, = open_micrographs([str(path)], self.star)
+        with patch('relion_mrc.np.fromfile', return_value=np.zeros(8)), \
+                self.assertRaisesRegex(ValueError, 'truncated') as error:
+            image.read(3)
+        self.assertNotIsInstance(error.exception, UnusableImage)
 
     def test_ambiguous_paths_and_explicit_project(self):
         near = self.write(self.star.parent / 'image.mrc')

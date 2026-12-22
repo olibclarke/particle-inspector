@@ -140,6 +140,7 @@ class ParticleStar:
         self.columns = tuple(particles.columns)
         self.optics = optics
         self.digest = sha256(data).hexdigest()
+        self.verify_selection = None
 
     def __len__(self):
         return len(self._particles.starts)
@@ -165,15 +166,20 @@ class ParticleStar:
             keep[i] = 1
         if not any(keep):
             raise ValueError('Select at least one particle for STAR export.')
-        if all(keep):
-            return self._data
-        view, out, previous = memoryview(self._data), BytesIO(), 0
-        for selected, start, end in zip(keep, self._particles.starts, self._particles.ends):
-            if not selected:
-                out.write(view[previous:start])
-                previous = end
-        out.write(view[previous:])
-        return out.getvalue()
+        result = self._data
+        if not all(keep):
+            view, out, previous = memoryview(self._data), BytesIO(), 0
+            for selected, start, end in zip(keep, self._particles.starts, self._particles.ends):
+                if not selected:
+                    out.write(view[previous:start])
+                    previous = end
+            out.write(view[previous:])
+            result = out.getvalue()
+        # The input STAR is a byte snapshot, but its image paths are live.
+        # Revalidate after collecting the rows, including select-all exports.
+        if self.verify_selection is not None:
+            self.verify_selection(keep)
+        return result
 
 
 def read_star(path):

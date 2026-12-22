@@ -113,6 +113,14 @@ During a longer search, the gallery updates with up to 120 top hits so far, excl
 
 During a slider drag, **Preview** indicates an approximate WebGL 2 rendering of the images already in the browser. A sharper setting may need fresh pixels. **On release** means the browser will wait for the server. After you release or pause, Inspector replaces the preview with images calculated from the source. Wait for **Updating…** to clear before comparing fine details.
 
+## Unavailable images
+
+When an entire micrograph is constant, varies only within float32 rounding error or contains NaN or infinity, Inspector flags that image and continues with the remaining fields. Expand the warning under **Find similar** for counts, reasons and example micrographs. A flat crop on an otherwise usable image stays in the search.
+
+Original and denoised images are checked separately. Switch the display, **Similarity** or **Statistics** to the usable source as needed. Remove unavailable examples before searching that source. Affected scores or measurements sort last, stay out of plots and appear blank in CSV. All particle rows, decisions and center edits are retained.
+
+Missing files, truncated stacks and inconsistent geometry stop the affected calculation. Restore access and choose **Retry** for a temporary read error. If a CryoSPARC job was rerun or a RELION file was replaced, reopen the inputs. The chooser checks job outputs again when opening a review. STAR export checks the micrographs used by the selected particles.
+
 ## Measurements
 
 Open **Plots** while statistics are running and choose an image measurement such as **Background SD**. The plot fills in as batches arrive. Try **Peak contrast (σ)** on the second axis to see how the two measurements vary together. The count distinguishes particles still pending from measured particles with missing values. Early results come from the first micrographs processed and may differ from the full dataset.
@@ -148,7 +156,7 @@ Rotational normalized cross-correlation (NCC) searches 64 angles without transla
 
 The app autosaves decisions, classes, examples, scoring settings and manual centers on the host running Python. New datasets use `~/.particle-inspector`. Reopen the same inputs and launch settings to resume. `--review-name NAME` creates an independent review initialized from the default one, if present. Undo history, plot filters and temporary coordinate switches belong to the tab.
 
-**Upgrading an existing review.** If a dataset already has a folder in `~/.particle-curator`, Inspector reuses its decisions and feature cache in place. If the dataset exists in both locations, `~/.particle-inspector` takes priority. An explicit `--data PATH` always takes precedence. Keep review folders private.
+**Upgrading an existing review.** Inspector rebuilds older descriptors once to record image availability. Existing decisions and center edits remain in place. If a dataset already has a folder in `~/.particle-curator`, Inspector reuses that folder. If the dataset exists in both locations, `~/.particle-inspector` takes priority. An explicit `--data PATH` always takes precedence. Keep review folders private.
 
 - **Session JSON** backs up a review for the identical source rows. **Decisions CSV** lists all rows in input order with loaded metrics. Check **Include image measurements in CSV** to compute and include all eight image measurements, even if you have not run a search. Import long UIDs as text in spreadsheets. After center edits, `review_dx_A` and `review_dy_A` measure shifts from the launch coordinates, positive right and down. Stale similarity values are omitted.
 - **Selected STAR** writes the selected rows in input order with original metadata, coordinates, image references and optics. To export all accepted rows, clear filters, open **Accepted** and select all.

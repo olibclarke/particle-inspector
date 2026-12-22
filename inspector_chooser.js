@@ -194,12 +194,16 @@ $('openReview').onclick=async()=>{
  if(!checked||$('openReview').disabled||!form.reportValidity())return;
  const values=settings();
  if(JSON.stringify(values)!==JSON.stringify(checked.settings)){invalidate();return}
- for(const key of Object.keys(checked.outputs))values[key]=$('output-'+key).value;
+ const revisions={};
+ for(const [key,choices] of Object.entries(checked.outputs)){
+  const endpoint=values[key]=$('output-'+key).value;
+  revisions[key]=choices.find(choice=>choice.endpoint===endpoint)?.revision;
+ }
  $('inputs').disabled=true;
  $('openReview').disabled=$('checkSource').disabled=true;
  status('Loading particles and checking the first crops…',true);
  try{
-  const {url}=await post('open-review',{settings:values});
+  const {url}=await post('open-review',{settings:values,revisions});
   if(!internal(url))throw new Error('Invalid review address.');
   location.assign(url);
  }catch(error){

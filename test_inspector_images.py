@@ -4,6 +4,7 @@ from contextlib import contextmanager
 from copy import copy
 from io import BytesIO
 import json
+import os
 from pathlib import Path
 from queue import Queue
 from tempfile import TemporaryDirectory
@@ -453,7 +454,7 @@ class ImageTests(unittest.TestCase):
     def test_maximum_display_dimension_and_invalid_requests(self):
         src, _ = fixture()
         src['images'][0]['shape'] = [128, 2048]
-        src['read'] = lambda i, k: np.ones((128, 2048), np.float32)
+        src['read'] = lambda i, k: np.arange(128*2048, dtype=np.float32).reshape(128, 2048)
         viewer = Images(src)
         self.assertEqual(1800, max(decode(viewer.field(0, 'raw')).shape))
         for args in [(-1, 'raw'), (1, 'invalid'), (0, 'raw', 1),
@@ -605,6 +606,43 @@ class PreviewTests(unittest.TestCase):
     def load(self):
         self.manifest.write_text(json.dumps(self.data))
         return load_preview(self.root)
+
+    def test_changed_preview_file_keeps_row_identity_and_invalidates_pixels(self):
+        self.row['denoised'] = 'clean.npy'
+        a = np.arange(15000, dtype=np.float32).reshape(100, 150)
+        raw, clean = self.root / 'raw.npy', self.root / 'clean.npy'
+        np.save(raw, a)
+        np.save(clean, -a)
+        src = self.load()
+        images = Images(src)
+        images.tile(0, 'raw')
+        stat = raw.stat()
+        replacement = self.root / 'replacement.npy'
+        np.save(replacement, a[::-1])
+        os.utime(replacement, ns=(stat.st_atime_ns, stat.st_mtime_ns))
+        replacement.replace(raw)
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            images.tile(0, 'raw')
+        with self.assertRaisesRegex(ValueError, 'changed'):
+            src['read'](0, 'raw')
+        self.assertTrue(images.tile(0, 'denoised'))
+        fresh = self.load()
+        self.assertEqual(src['identity'], fresh['identity'])
+        self.assertNotEqual(src['source_revision'], fresh['source_revision'])
+
+    def test_reject_aliased_duplicate_or_partial_denoised_previews(self):
+        self.row['denoised'] = 'alias.npy'
+        (self.root / 'alias.npy').symlink_to('raw.npy')
+        with self.assertRaisesRegex(ValueError, 'original image'):
+            self.load()
+        self.row['denoised'] = 'other.npy'
+        np.save(self.root / 'other.npy', np.ones((100, 150), np.float32))
+        self.data['images'].append(dict(self.row, uid='5', ref_uids=['2', '3']))
+        with self.assertRaisesRegex(ValueError, 'share'):
+            self.load()
+        del self.row['denoised']
+        with self.assertRaisesRegex(ValueError, 'incomplete'):
+            self.load()
 
     def test_source_variation_is_exact_and_ignores_nonfinite_values(self):
         metadata = {

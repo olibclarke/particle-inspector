@@ -41,6 +41,23 @@ def check_chooser(page, fixture):
     page.select_option('#output-particles', 'J3:subset')
     assert page.input_value('#output-micrographs') == 'J1:micrographs'
     fixture.load.assert_not_called()
+    # A completed rerun can leave all names and counts unchanged.
+    fixture.jobs['J3'].model = SimpleNamespace(completed_count=2)
+
+    def stale_output(route):
+        # This one request must fail in the real in-memory handler. The next
+        # open, after checking sources again, still has to return HTTP 200.
+        request = route.request
+        mime, body = fixture.http.request('/open-review', request.post_data_buffer, status=400,
+                                          mime=request.headers['content-type'], raw=True)
+        route.fulfill(status=400, content_type=mime, body=body)
+
+    page.route(ROOT + 'open-review', stale_output, times=1)
+    page.click('#openReview')
+    expect(page.locator('#sourceError')).to_contain_text('changed')
+    fixture.load.assert_not_called()
+    page.click('#checkSource')
+    page.select_option('#output-particles', 'J3:subset')
     page.click('#openReview')
     page.wait_for_url(ROOT + 'review/*/')
     page.wait_for_function('ready && !tilesLoading()')

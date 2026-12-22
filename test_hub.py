@@ -103,6 +103,25 @@ class HubTests(unittest.TestCase):
         state = self.request(first['url']+'preparation')
         self.assertEqual((state['paused'], state['workers']), (True, 8))
 
+    def test_rerun_after_check_and_after_open_keeps_original_session(self):
+        _, hub = self.launch()
+        body = dict(token=hub.token, settings=self.form)
+        checked = self.request('/check-source', body)['outputs']
+        versions = {key: rows[0]['revision'] for key, rows in checked.items()}
+        self.jobs['J3'].model = Obj(completed_count=2)
+        reply = self.request('/open-review', dict(body, revisions=versions), status=400)
+        self.assertIn('changed', reply['error'])
+        self.load.assert_not_called()
+        first = self.open_review()
+        review = hub.reviews[first['id']].app
+        checked = self.request('/check-source', body)['outputs']
+        review.src['output_revisions'] = {key: rows[0]['revision'] for key, rows in checked.items()}
+        self.assertEqual(first, self.open_review())
+        self.picks.slots[0].versions = [42]
+        self.assertIn('fresh review', self.open_review(status=400)['error'])
+        self.load.assert_called_once()
+        self.assertEqual(boot(self.request(first['url']))['token'], review.token)
+
     def test_review_paths_and_tokens_are_isolated(self):
         _, hub = self.launch('--choose')
         a = self.open_review(review_name='first')['url']

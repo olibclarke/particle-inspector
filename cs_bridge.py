@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: AGPL-3.0-only
-"""Adapted for Particle Inspector from Live Picker (cs_bridge.py, a71517e)."""
+"""Adapted for Particle Inspector from Live Picker (cs_bridge.py, a71517e and d3d912b)."""
 import contextlib
 from dataclasses import dataclass
 import json
@@ -145,20 +145,70 @@ def source(project, endpoint, kind, required, optional=(), *, field="job", revie
 
 
 def geometry(ds, i, slot=RAW):
-    shape = tuple(map(int, ds[slot+"/shape"][i]))
-    idx = int(ds[slot+"/idx"][i])
+    shape = np.asarray(ds[slot+"/shape"][i])
+    idx = ds[slot+"/idx"][i]
     path = os.fsdecode(ds[slot+"/path"][i])
-    pixel = positive(float(ds[slot+"/psize_A"][i]), "pixel size")
-    if len(shape) != 2 or min(shape) <= 0 or not path or idx < 0:
+    pixel = np.asarray(ds[slot+"/psize_A"][i])
+    if pixel.ndim or pixel.dtype.kind not in "fiu":
+        raise ValueError("Invalid micrograph pixel size")
+    pixel = positive(float(pixel), "pixel size")
+    if (shape.shape != (2,) or shape.dtype.kind not in "iu" or min(shape) <= 0
+            or not path.removeprefix(">") or "\0" in path or not _valid_index(idx)):
         raise ValueError("Invalid micrograph dimensions, path or stack index")
-    return dict(file=path, idx=idx, native_shape=list(shape), native_psize_A=pixel)
+    return dict(file=path, idx=int(idx), native_shape=shape.tolist(), native_psize_A=pixel)
 
 
-def same_exposure(row, ds, i):
+def _valid_index(idx):
+    return isinstance(idx, (int, np.integer)) and not isinstance(idx, bool) and idx >= 0
+
+
+def plane_path(name, root=None):
+    """Normalize CryoSPARC paths using metadata only, even on an unmounted client."""
+    path = Path(os.fsdecode(name).removeprefix(">"))
+    if not path.name or ".." in path.parts or "\0" in str(path):
+        raise ValueError("Invalid micrograph path")
+    if root is not None and path.is_absolute() and path.is_relative_to(root):
+        return path.relative_to(root)
+    return path
+
+
+def same_exposure(row, ds, i, root=None):
     g = geometry(ds, i)
-    if (any(row[k] != g[k] for k in ("file", "idx", "native_shape"))
+    if (any(row[k] != g[k] for k in ("idx", "native_shape"))
+            or plane_path(row["file"], root) != plane_path(g["file"], root)
             or not math.isclose(row["native_psize_A"], g["native_psize_A"], rel_tol=1e-6)):
         raise ValueError(f"Aligned image changed or mismatched for UID {row['uid']}")
+
+
+def validate_denoised_mapping(root, raw, denoised, *, automatic):
+    """Check all exposures, including those outside a limited particle review."""
+    def planes(src, slot):
+        paths, indices = src.data[slot+"/path"], src.data[slot+"/idx"]
+        for uid, i in src.rows.items():
+            if not _valid_index(indices[i]):
+                raise ValueError(f"Invalid {slot} stack index in {src.endpoint} at source index {i}.")
+            yield uid, (plane_path(paths[i], root), int(indices[i]))
+
+    aligned = dict(planes(raw, RAW))
+    originals = set(aligned.values())
+    if denoised is not raw:
+        originals.update(plane for _, plane in planes(denoised, RAW))
+    # An entire imported passthrough is just another name for the raw source.
+    # Explicit choices, partial aliases and permuted raw planes are ambiguous.
+    passthrough, alias, seen = automatic, None, {}
+    for uid, plane in planes(denoised, DENOISED):
+        i = denoised.rows[uid]
+        if plane in seen:
+            raise ValueError(f"{denoised.endpoint} uses the same denoised image for source indices "
+                             f"{seen[plane]} and {i}. Check the denoised output.")
+        seen[plane] = i
+        passthrough = passthrough and aligned[uid] == plane
+        if plane in originals:
+            alias = i
+    if alias is not None and not passthrough:
+        raise ValueError(f"{denoised.endpoint} points to an aligned raw image at denoised source "
+                         f"index {alias}. Check the denoised output.")
+    return not passthrough
 
 
 def check_extent(native, denoised):
@@ -225,6 +275,10 @@ def _bin_raw(plane, factor):
     return out
 
 
+class _UnreadableMRC(ValueError):
+    """Corrupt or incomplete MRC data. A downloaded copy may need replacing."""
+
+
 class ClassStack:
     """Keep one project stack available for the review, even on an unmounted client."""
 
@@ -247,7 +301,7 @@ class ClassStack:
                 self._name = info["file"]
             try:
                 return _read_plane(self._path, info, info, 1, False)
-            except (OSError, EOFError):
+            except (OSError, EOFError, _UnreadableMRC):
                 # A future retry should be able to fetch the stack again.
                 self._context.close()
                 self._name = None
@@ -263,22 +317,39 @@ def load_plane(project, info, native, factor, override, denoised=False, *, accel
 
 def _read_plane(path, info, native, factor, denoised, *, accelerator=None):
     import mrcfile
+    from inspector_pixels import check_pixels
     h, w = native["native_shape"]
     bh, bw = h//factor, w//factor
     if not min(bh, bw):
         raise ValueError("Binning factor exceeds field dimensions")
-    with mrcfile.mmap(path, mode="r", permissive=True) as f:
+    name = Path(info["file"]).name
+    try:
+        handle = mrcfile.mmap(path, mode="r", permissive=True)
+    except (ValueError, EOFError, OverflowError, RuntimeWarning) as exc:
+        raise _UnreadableMRC(f"Cannot read MRC {name}. Check for a truncated file or invalid header.") from exc
+    with handle as f:
         plane, idx = f.data, info["idx"]
+        # Permissive MRC reads may return a header without any mapped data.
+        if plane is None or not plane.size:
+            raise _UnreadableMRC(f"Cannot read MRC data for {name}. Check for a truncated file or invalid header.")
+        if plane.dtype.kind not in "fiu":
+            raise ValueError(f"Unsupported MRC data type for {name}. Use a real-valued image.")
+        if not _valid_index(idx):
+            raise ValueError(f"Invalid MRC stack index {idx} for {name}")
         if plane.ndim == 3 and idx < len(plane):
             plane = plane[idx]
         elif plane.ndim != 2 or idx:
-            raise ValueError("Invalid MRC stack index")
+            raise ValueError(f"Invalid MRC stack index {idx} for {name}")
         if list(plane.shape) != info["native_shape"] or tuple(int(getattr(f.header, k)) for k in
                 ("mapc","mapr","maps")) != (1,2,3):
-            raise ValueError("MRC shape or axis order disagrees with the source")
+            raise ValueError(f"MRC shape or axis order disagrees with the source for {name}")
+        if denoised:
+            check_extent(native, info)
+        # Check the selected native plane before cropping incomplete bins or
+        # resampling. Geometry and file errors must never look like masked data.
+        check_pixels(plane, name)
         if denoised:
             from PIL import Image
-            check_extent(native,info)
             # Full extents map the same physical field. Exclude the same incomplete
             # right and bottom bins as the native image, including fractional pixels.
             box = (0., 0., plane.shape[1]*bw*factor/w, plane.shape[0]*bh*factor/h)
@@ -288,8 +359,7 @@ def _read_plane(path, info, native, factor, denoised, *, accelerator=None):
             result = accelerator.bin_raw(plane, factor) if accelerator is not None else None
             if result is None:
                 result = _bin_raw(plane, factor)
-    if not np.isfinite(result).all() or result.std() == 0:
-        raise ValueError("Invalid or constant image")
+    check_pixels(result, name)
     return result
 
 
@@ -324,7 +394,8 @@ def reference_fraction(d, j, info, alignment, *, skip_off_grid=False):
     if (not np.array_equal(value("micrograph_shape"),shape)
             or not math.isclose(float(value("micrograph_psize_A")),pix,rel_tol=1e-6)
             or ("location/micrograph_idx" in d and value("micrograph_idx")!=info["idx"])
-            or Path(os.fsdecode(value("micrograph_path"))).name != Path(info["file"]).name):
+            or Path(os.fsdecode(value("micrograph_path")).removeprefix(">")).name
+            != Path(info["file"].removeprefix(">")).name):
         raise ValueError("Reference particle image geometry or basename mismatch")
     frac = np.array([value("center_x_frac"), value("center_y_frac")], dtype=np.float64)
     if skip_off_grid and not np.all((frac >= 0) & (frac < 1)):

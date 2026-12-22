@@ -19,7 +19,7 @@ from inspector_rank import DEFAULT_RADII, DESCRIPTOR_DTYPE, DESCRIPTOR_SHAPE, ME
 
 
 # Bump when the crop sampling, preprocessing or descriptor algorithm changes.
-_VERSION = 2
+_VERSION = 3
 _BATCH = 128
 _FIRST_BATCH = 8
 _FIELDS_PER_BATCH = 4
@@ -27,7 +27,7 @@ _EDIT_LIMIT = 16384  # 16 MiB of vectors, plus keys and metrics.
 _MEASUREMENT_LIMIT = 16384
 _MAX_MEASUREMENTS = 131072  # Up to 4.5 MiB of binary rows and metrics to catch up.
 _ROW = np.dtype([('vector', DESCRIPTOR_DTYPE, DESCRIPTOR_SHAPE),
-                 ('metrics', np.float32, (len(METRICS),))])
+                 ('metrics', np.float32, (len(METRICS),)), ('problem', np.uint32)])
 
 
 def _load(path, n, mode):
@@ -93,6 +93,9 @@ class Features:
         self._edits = OrderedDict()
         self._order = np.argsort(src['fields'], kind='stable').astype(np.int32)
         self._order.flags.writeable = False
+        fields = np.asarray(src['fields'])[self._order]
+        self._starts = np.flatnonzero(np.r_[True, fields[1:] != fields[:-1]]) if len(fields) else np.empty(0, int)
+        self._restored = set()
         self._publishing = None
 
     def _diameter(self, kind, diameter):
@@ -101,11 +104,44 @@ class Features:
             raise ValueError('Choose an available image source and a positive finite diameter.')
         return diameter
 
+    def first_rows(self):
+        """One pick per occupied field, in source field order."""
+        return self._order[self._starts]
+
     def _target(self, kind, diameter):
-        params = [_VERSION, self.src['identity'], len(self._order), kind, diameter.hex(),
+        params = [_VERSION, self.src['identity'], self.src.get('source_revision'), len(self._order), kind, diameter.hex(),
                   _ROW.descr, METRICS, DEFAULT_RADII]
         digest = sha256(json.dumps(params).encode()).hexdigest()
         return self.directory / f'features-{digest}.npy'
+
+    def _restore(self, data, kind, count):
+        """A problem covers a whole field. Read one committed row per field."""
+        if not count or kind in self._restored:
+            return
+        first = self._order[self._starts[:np.searchsorted(self._starts, count)]]
+        codes = data['problem'][first]
+        for j in np.flatnonzero(codes):
+            self.images.remember_problem(int(self.src['fields'][first[j]]), kind, int(codes[j]))
+        if count == len(self._order):
+            self._restored.add(kind)
+
+    def _describe(self, rows, kind, diameter, centers=None):
+        """Describe only usable crops, retaining every particle's source row."""
+        codes = np.zeros(len(rows), dtype=np.uint8)
+        crops = self.images.crops(rows, kind, diameter=diameter, centers=centers, problems=codes)
+        if not codes.any():
+            return (*describe(crops), codes)
+        usable = codes == 0
+        # The scoring kernels require finite input. The separate problem
+        # code masks these placeholders from all scores and exemplars.
+        vectors = np.zeros((len(rows), *DESCRIPTOR_SHAPE), dtype=DESCRIPTOR_DTYPE)
+        metrics = {name: np.full(len(rows), np.nan, dtype=np.float32) for name in METRICS}
+        if usable.any():
+            good, values = describe(crops[usable])
+            vectors[usable] = good
+            for name in METRICS:
+                metrics[name][usable] = values[name]
+        return vectors, metrics, codes
 
     def _snapshot(self, target, done):
         """Pin a readable prefix without waiting for a build or starting one."""
@@ -130,7 +166,8 @@ class Features:
 
     def available(self, kind, diameter):
         """How many rows can a newly opened review read without starting work?"""
-        _, count = self._snapshot(self._target(kind, float(diameter)), 0)
+        data, count = self._snapshot(self._target(kind, float(diameter)), 0)
+        self._restore(data, kind, count)
         return count
 
     def measurements(self, kind, diameter, start, *, done=0, centers=None, limit=None):
@@ -150,6 +187,8 @@ class Features:
         if start > available:
             start = 0
         rows = self._order[start:min(available, start + limit)]
+        if len(rows) and self.src.get('verify_images'):
+            self.images.verify(kind, np.unique(self.src['fields'][rows]))
         # Advanced indexing copies only metrics, keeping edits private and
         # allowing the writer to finish or rename its map during serialization.
         values = data['metrics'][rows] if len(rows) else np.empty((0, len(METRICS)), np.float32)
@@ -175,6 +214,8 @@ class Features:
         for row, center in centers.items():
             xy = checked_center(self.src, row, center)
             positions[int(row)] = xy
+        if self.src.get('verify_images'):
+            self.images.verify(kind, {int(self.src['fields'][i]) for i in positions})
         result, missing = {}, []
         with self._edit_lock:
             for row, xy in positions.items():
@@ -188,8 +229,7 @@ class Features:
             missing.sort(key=lambda row: self.src['fields'][row])
             for start in range(0, len(missing), _BATCH):
                 rows = missing[start:start + _BATCH]
-                crops = self.images.crops(rows, kind, diameter=diameter, centers=positions)
-                vectors, metrics = describe(crops)
+                vectors, metrics, _ = self._describe(rows, kind, diameter, positions)
                 for i, row in enumerate(rows):
                     # Own a single vector so one LRU entry cannot pin the batch.
                     vector = vectors[i].copy()
@@ -241,6 +281,10 @@ class Features:
                         stop.wait(.2)
                 if stop.is_set():
                     raise _YieldBuild
+            # One metadata check per search or pass, after waiting for any
+            # other writer. Avoid a network request for every field or tile.
+            if self.src.get('verify_revision'):
+                self.src['verify_revision']()
             data = _load(target, n, mode)
             if data is None:
                 try:
@@ -250,10 +294,14 @@ class Features:
                 data = _load(target, n, mode)
                 if data is None:
                     raise ValueError('Could not verify the completed descriptor cache.')
+            else:
+                self.images.verify(kind)
+                self._restore(data, kind, n)
         if edits:
             # A private copy-on-write mapping copies only pages touched here.
             for row, (vector, stats) in edits.items():
-                data[row] = vector, [stats[name] for name in METRICS]
+                data['vector'][row] = vector
+                data['metrics'][row] = [stats[name] for name in METRICS]
             data.flags.writeable = False
         if progress is not None:
             progress(n, n)
@@ -272,8 +320,7 @@ class Features:
             # Check cancellation between fields. A shared in-flight image load
             # must still complete for any gallery requests waiting for it.
             with self.images.preparing(None if initial else check_stop):
-                crops = self.images.crops(rows, kind, diameter=diameter)
-                return describe(crops)
+                return self._describe(rows, kind, diameter)
 
         first = next(batches, None)
         if first is None:
@@ -315,6 +362,9 @@ class Features:
                 raise OSError(f'Insufficient disk space for {n:,} particle descriptors.')
             data = np.lib.format.open_memmap(staging, 'w+', dtype=_ROW, shape=(n,))
             done = 0
+        elif done:
+            self.images.verify(kind)
+            self._restore(data, kind, done)
 
         def checkpoint():
             data.flush()
@@ -330,8 +380,9 @@ class Features:
 
         def commit(rows, result):
             nonlocal done, saved, last_flush
-            vectors, metrics = result
+            vectors, metrics, codes = result
             data['vector'][rows] = vectors
+            data['problem'][rows] = codes
             for i, name in enumerate(METRICS):
                 data['metrics'][rows, i] = metrics[name]
             done += len(rows)
@@ -359,9 +410,13 @@ class Features:
             # Keep only fully scored blocks, including on user cancellation.
             checkpoint()
             raise
+        self.images.verify(kind)
+        if self.src.get('verify_revision'):
+            self.src['verify_revision']()
         data.flush()
         del data
         staging.replace(target)
+        self._restored.add(kind)
         marker.unlink(missing_ok=True)
 
 
@@ -370,6 +425,7 @@ class _Pass:
     kind: str
     state: str = 'queued'
     done: int = 0
+    error: str = ''
 
 
 class Preparation:
@@ -420,7 +476,13 @@ class Preparation:
     def status(self):
         with self.condition:
             def progress(step):
-                return dict(kind=step.kind, state=self._state(step), done=step.done, total=self.total)
+                info = dict(kind=step.kind, state=self._state(step), done=step.done, total=self.total)
+                problems = self.features.images.unavailable(step.kind)
+                if problems:
+                    info['unavailable'] = problems
+                if step.state == 'error' and step.error:
+                    info['error'] = step.error
+                return info
 
             result = progress(self.descriptors)
             result.update(diameter=self.diameter, workers=self.features.images.workers,
@@ -468,6 +530,7 @@ class Preparation:
                 self._interrupt(step)
             elif step.state == 'error':
                 step.state = 'queued'
+                step.error = ''
             self.condition.notify_all()
 
     def begin_search(self):
@@ -484,7 +547,7 @@ class Preparation:
                     if step.kind == kind:
                         if success:
                             step.state, step.done = 'ready', self.total
-                        elif step.state != 'ready' and not self.paused:
+                        elif success is False and step.state != 'ready' and not self.paused:
                             step.state = 'error'
                         break
             self.condition.notify_all()
@@ -526,6 +589,8 @@ class Preparation:
             except Exception as exc:
                 # Leave the display and explicit searches available on I/O failure.
                 outcome = 'error'
+                message = (str(exc)[:240] if isinstance(exc, ValueError)
+                           else 'Could not read the source images. Check file access and retry.')
                 if not stop.is_set():
                     print(f'Background preparation stopped for {step.kind} images '
                           f'({type(exc).__name__}). Use Retry to resume.', flush=True)
@@ -539,6 +604,7 @@ class Preparation:
                             and self.centers and centers is not self.centers):
                         outcome = 'queued'
                     step.state = outcome
+                    step.error = message if outcome == 'error' else ''
                     if outcome == 'ready':
                         step.done = self.total
                     self.condition.notify_all()

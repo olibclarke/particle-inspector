@@ -4,7 +4,6 @@ No particle stack is opened, even for refined or extracted particle inputs.
 """
 from hashlib import sha256
 import json
-import os
 from pathlib import Path
 import re
 from types import SimpleNamespace
@@ -94,10 +93,7 @@ def _sources(project, jobs, alignment, preview_fields=None):
         sources["denoised"] = cs.source(project, jobs["denoised"], "exposure",
                                         [cs.RAW, cs.DENOISED], field="denoised")
     elif cs.DENOISED + "/path" in cs.columns(raw.data):
-        # Some imported exposures alias the original plane in both slots.
-        if any(not np.array_equal(raw.data[cs.RAW + k], raw.data[cs.DENOISED + k])
-               for k in ("/path", "/idx")):
-            sources["denoised"] = raw
+        sources["denoised"] = raw
     if jobs["metrics"]:
         sources["metrics"] = _particles(project, jobs["metrics"], "metrics", [])
     for src in sources.values():
@@ -110,19 +106,15 @@ def _sources(project, jobs, alignment, preview_fields=None):
     return sources
 
 
-def _path(name, root):
-    path = Path(os.fsdecode(name).removeprefix(">"))
-    return path.relative_to(root) if path.is_absolute() and path.is_relative_to(root) else path
-
-
 def _check_field(data, rows, info, root, source, alignment=None):
     # Live Picker checks one pick. Validate all others on this field in bulk.
     if info["idx"] and "location/micrograph_idx" not in data:
         raise ValueError(f"Particles lack a stack index for micrograph UID {info['uid']} in {source}.")
     cs.reference_fraction(data, rows[0], info, alignment)
     path = data["location/micrograph_path"]
-    if (_path(path[rows[0]], root) != _path(info["file"], root)
-            or np.any(path[rows] != path[rows[0]])
+    expected = cs.plane_path(info["file"], root)
+    if (cs.plane_path(path[rows[0]], root) != expected
+            or any(cs.plane_path(path[j], root) != expected for j in rows[path[rows] != path[rows[0]]])
             or np.any(data["location/micrograph_shape"][rows] != info["native_shape"])
             or not np.allclose(data["location/micrograph_psize_A"][rows], info["native_psize_A"],
                                rtol=1.e-6, atol=0)
@@ -169,11 +161,9 @@ def _index(project, sources, diameter, alignment):
             if key not in den.rows:
                 raise ValueError(f"{den.endpoint} lacks denoised micrograph UID {key}.")
             j = den.rows[key]
-            cs.same_exposure(info, other, j)
+            cs.same_exposure(info, other, j, root)
             clean = cs.geometry(other, j, cs.DENOISED)
             cs.check_extent(info, clean)
-            if (info["idx"] == clean["idx"] and _path(info["file"], root) == _path(clean["file"], root)):
-                raise ValueError(f"The denoised image aliases the original at UID {key}. Choose a denoised job.")
         h, w = info["native_shape"]
         pixel = info["native_psize_A"]
         if diameter > min(w, h) * pixel:
@@ -195,8 +185,11 @@ def _index(project, sources, diameter, alignment):
             factor -= 1
         edge[rows] = np.minimum(centers + .5, np.array([w, h]) - centers - .5).min(axis=1) * pixel
         xy[rows] = (centers + .5) / factor - .5
-        images.append(dict(uid=key, name=Path(info["file"]).stem, shape=[h//factor, w//factor],
+        images.append(dict(uid=key, source_index=int(indices[group]),
+                           name=Path(info["file"]).stem, shape=[h//factor, w//factor],
                            psize_A=pixel*factor, extent_A=(w*pixel, h*pixel)))
+        if den:
+            images[-1]["denoised_source_index"] = j
         planes.append((info, clean, factor))
     return images, planes, fields, xy, edge
 
@@ -289,6 +282,9 @@ def _snapshot(project, project_id, jobs, diameter, alignment, preview_fields=Non
     sources = _sources(project, jobs, alignment, preview_fields)
     try:
         files = _ProjectFiles(project)
+        if "denoised" in sources and not cs.validate_denoised_mapping(
+                Path(files.dir), sources["micrographs"], sources["denoised"], automatic=not jobs["denoised"]):
+            del sources["denoised"]
         images, planes, fields, xy, edge = _index(files, sources, diameter, alignment)
         scores = _scores(sources, images, fields)
         scores["Edge distance (Å)"] = edge
@@ -321,10 +317,39 @@ def _revision(src):
     if model is None:
         model = getattr(src.job, "doc", None)
     spec = src.job.outputs[src.group]
-    slots = sorted((r.name, str(r.dtype), str(getattr(r, "versions", None)),
+    slots = sorted((r.name, str(getattr(r, "dtype", None)), str(getattr(r, "versions", None)),
                     str(getattr(r, "metafiles", None))) for r in (*spec.slots, *spec.results))
-    return (getattr(model, "completed_at", None), getattr(model, "completed_count", None),
-            spec.num_items, slots)
+
+    def value(key):
+        return model.get(key) if isinstance(model, dict) else getattr(model, key, None)
+
+    return (value("completed_at"), value("completed_count"), spec.num_items, slots)
+
+
+def _revision_digest(value):
+    return sha256(json.dumps(value, default=str, sort_keys=True).encode()).hexdigest()
+
+
+def revision_token(job, group):
+    """Opaque chooser check for one output without exposing its file paths."""
+    return _revision_digest(_revision(SimpleNamespace(job=job, group=group)))
+
+
+def _verify_revision(project, endpoints, revisions):
+    """Recheck job runs and wiring without reading any particle or image tables."""
+    jobs = {}
+    for key, endpoint in endpoints.items():
+        uid, group = endpoint.split(":")
+        try:
+            if uid not in jobs:
+                jobs[uid] = project.find_job(uid)
+            job = jobs[uid]
+            unchanged = (job.status == "completed" and group in job.outputs
+                         and _revision(SimpleNamespace(job=job, group=group)) == revisions[key])
+        except Exception:
+            raise ValueError(f"Cannot verify {endpoint}. Check your CryoSPARC connection and access.") from None
+        if not unchanged:
+            raise ValueError(f"Source {endpoint} changed during review. Reopen the dataset.")
 
 
 def _complete_subset(project, snap, alignment_keys, alignment_digest):
@@ -616,6 +641,7 @@ def _publish(project, workspace, snap, groups, *, read, diameter, alignment):
     title = f"Particle Inspector · {picks.endpoint}{_scope(snap.limited_fields)}"
     if "selected" in groups:
         title += " · Selected only"
+    _verify_revision(project, snap.endpoints, snap.revisions)
     job = project.create_external_job(workspace_uid=workspace, title=title)
     try:
         # Declare the connections and the UID passthrough while the External
@@ -681,7 +707,14 @@ def open_connected(project, particles, micrographs, diameter, denoised=None, ali
     override = Path(project_dir) if project_dir else None
     # Keep the read closures independent of the full CryoSPARC datasets in snap.sources.
     files, planes, identity, n = snap.files, snap.planes, snap.identity, len(snap.ids)
-    revisions = snap.revisions
+    revisions, endpoints = snap.revisions, snap.endpoints
+    # A rerun can replace pixels under the same paths and UIDs. Preserve review
+    # decisions but isolate image caches from earlier runs and metadata-only jobs.
+    image_runs = {endpoints[key]: revisions[key] for key in ("micrographs", "denoised") if key in endpoints}
+    mount = str(override.expanduser().resolve()) if override else None
+    source_revision = _revision_digest([mount, image_runs])
+    output_revisions = {key: _revision_digest(revision) for key, revision in revisions.items()}
+
     views = ["raw", "denoised"] if "denoised" in snap.sources else ["raw"]
     mode = alignment or "stored"
     from inspector_class2d import resolve
@@ -704,6 +737,9 @@ def open_connected(project, particles, micrographs, diameter, denoised=None, ali
         factor = np.array([f for _, _, f in planes])[snap.fields, None]
         origins = (frac * shape + .5) / factor - .5
 
+    def verify_revision():
+        _verify_revision(controller, endpoints, revisions)
+
     def overlay(value, *, arrays=False):
         job = endpoint(value, project_id, server)
         try:
@@ -721,6 +757,7 @@ def open_connected(project, particles, micrographs, diameter, denoised=None, ali
                              **({'accelerator': accelerator} if accelerator is not None else {}))
 
     def preview(groups):
+        verify_revision()
         return {name: len(rows) for name, rows in _groups(groups, n).items()}
 
     def publish(workspace, groups):
@@ -736,6 +773,7 @@ def open_connected(project, particles, micrographs, diameter, denoised=None, ali
 
     name = f"{project_id}/{snap.endpoints['particles']}{_scope(snap.limited_fields)}"
     return dict(name=name, identity=identity, limited_fields=snap.limited_fields,
+                source_revision=source_revision, verify_revision=verify_revision, output_revisions=output_revisions,
                 diameter=diameter, images=snap.images, uids=[str(int(u)) for u in snap.ids],
                 fields=snap.fields, xy=snap.xy, metrics=snap.scores, sources=views,
                 alignment=mode, positions=positions, overlay=overlay,

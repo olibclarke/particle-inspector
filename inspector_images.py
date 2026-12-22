@@ -11,6 +11,7 @@ from hashlib import sha256
 import json
 import math
 from numbers import Real
+import os
 from pathlib import Path
 from threading import BoundedSemaphore, Condition, RLock, local
 
@@ -19,6 +20,7 @@ from PIL import Image
 from scipy.ndimage import affine_transform, gaussian_filter, map_coordinates
 
 import cs_bridge
+from inspector_pixels import REASONS, UnusableImage, check_pixels
 from teach_display import lowpass as filter_plane, render, standardize
 from teach_import import _centre
 
@@ -54,19 +56,36 @@ def load_preview(path):
     sources = ['raw']
     if all(row.get('denoised') for row in rows):
         sources.append('denoised')
+    elif any(row.get('denoised') for row in rows):
+        raise ValueError('The saved preview has an incomplete set of denoised images.')
     digest = sha256(json.dumps(manifest, sort_keys=True).encode())
     files, images, uids, fields, xy, edge, defocus = {}, [], [], [], [], [], []
+    revision = sha256()
+    originals, denoised = set(), set()
+
+    def stamp(info):
+        return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
     for i, row in enumerate(rows):
         for kind in sources:
             if not row.get(kind):
                 raise ValueError(f'Missing {kind} micrograph in preview.')
-            file = (path.parent / row[kind]).resolve()
+            reference = path.parent / row[kind]
+            file = reference.resolve()
             if file.suffix != '.npy' or not file.is_relative_to(path.parent) or not file.is_file():
                 raise ValueError('Preview image must be a NumPy file inside the sample folder.')
             stat = file.stat()
             digest.update(f'/{stat.st_size}/{stat.st_mtime_ns}'.encode())
-            files[i, kind] = file
+            key = stamp(stat)
+            revision.update(repr(key).encode())
+            files[i, kind] = reference, key
+            plane = key[:2]
+            if kind == 'raw':
+                originals.add(plane)
+            elif plane in denoised:
+                raise ValueError('Two preview fields share a denoised image.')
+            else:
+                denoised.add(plane)
         uid = row['uid']
         images.append(dict(uid=uid, name=row.get('name') or uid,
                            shape=row['shape'], psize_A=row['psize_A']))
@@ -85,6 +104,8 @@ def load_preview(path):
             uids.append(cs_bridge.uid(ids[j]) if ids is not None else f'saved:{uid}:{j}')
             fields.append(i)
             xy.append((x - .5, y - .5))
+    if originals & denoised:
+        raise ValueError('A denoised preview image points to an original image.')
     if not uids or len(set(uids)) != len(uids):
         raise ValueError('The sample needs reference picks with distinct identities.')
     fields = np.asarray(fields, dtype=np.intp)
@@ -93,13 +114,28 @@ def load_preview(path):
     if np.isfinite(defocus).any():
         metrics['Mean defocus (µm)'] = np.asarray(defocus)
 
+    def verify_images(indices=None, *, kind):
+        for i in range(len(images)) if indices is None else indices:
+            reference, key = files[i, kind]
+            if stamp(reference.stat()) != key:
+                raise ValueError(f'Preview image {reference.name} changed. Reopen the dataset.')
+
     def read(index, kind):
         if (index, kind) not in files:
             raise ValueError('Unavailable preview image.')
-        return np.load(files[index, kind], mmap_mode='r', allow_pickle=False)
+        reference, key = files[index, kind]
+        # Read the binned plane into memory. A file replaced during review
+        # must not invalidate a live memory map or reuse a cached descriptor.
+        with open(reference, 'rb', opener=lambda p, f: os.open(p, f | os.O_NONBLOCK)) as stream:
+            if stamp(os.fstat(stream.fileno())) != key:
+                raise ValueError(f'Preview image {reference.name} changed. Reopen the dataset.')
+            pixels = np.load(stream, allow_pickle=False)
+        verify_images([index], kind=kind)
+        return pixels
 
     parent = manifest.get('sources', {}).get('references') or manifest['job']
     return dict(name=f"{manifest['project']} / {parent}", identity=digest.hexdigest(),
+                source_revision=revision.hexdigest(), verify_images=verify_images,
                 diameter=diameter, images=images, uids=uids, fields=fields,
                 xy=np.asarray(xy), metrics=metrics, sources=sources, read=read, publish=None)
 
@@ -259,6 +295,10 @@ class Images:
         self._reads = _ReadQueue(self.lock)
         self.workers = workers
         self.accelerator = None
+        # Shared across alignment views. A masked denoised field says
+        # nothing about its original (and vice versa).
+        self._problems = {}
+        self._summaries = {}
         # Bound display work separately since a filtered plane needs a raw plane.
         self._display_slots = BoundedSemaphore(2)
         self._batch_slots = BoundedSemaphore(3)
@@ -338,6 +378,51 @@ class Images:
             del self._loading[key]
         return a
 
+    def remember_problem(self, index, kind, code):
+        if not 0 < code < len(REASONS):
+            raise ValueError('Invalid image problem in descriptor cache.')
+        with self.lock:
+            problems = self._problems.get(kind)
+            if problems is None:
+                problems = self._problems[kind] = np.zeros(len(self.src['images']), dtype=np.uint8)
+            if problems[index] != code:
+                problems[index] = code
+                self._summaries.pop(kind, None)
+
+    def unavailable(self, kind):
+        """Bound the size of progress replies even for mostly masked inputs."""
+        with self.lock:
+            if kind not in self._problems:
+                return None
+            if kind not in self._summaries:
+                problems = self._problems[kind]
+                indices = np.flatnonzero(problems)
+                counts = np.bincount(problems, minlength=len(REASONS))
+                examples = []
+                for i in indices[:5]:
+                    entry = dict(field=int(i), reason=REASONS[problems[i]])
+                    key = 'denoised_source_index' if kind == 'denoised' else 'source_index'
+                    if key in self.src['images'][i]:
+                        entry['sourceIndex'] = int(self.src['images'][i][key])
+                    examples.append(entry)
+                self._summaries[kind] = dict(
+                    fields=len(indices), particles=int(np.count_nonzero(problems[self.src['fields']])),
+                    examples=examples, reasons={r: int(counts[j]) for j, r in enumerate(REASONS)
+                                                if j and counts[j]})
+            return self._summaries[kind]
+
+    def missing(self, kind, rows):
+        """Return a mask in caller order, or None on the common all-valid path."""
+        with self.lock:
+            if kind in self._problems:
+                return self._problems[kind][self.src['fields'][rows]] != 0
+        return None
+
+    def verify(self, kind, indices=None):
+        verify = self.src.get('verify_images')
+        if verify is not None:
+            verify(indices, kind=kind)
+
     def _plane(self, index, kind, lowpass=None):
         # None requests untouched pixels for scoring. Zero requests standardized
         # pixels without additional low-pass filtering for display.
@@ -350,20 +435,30 @@ class Images:
                     pixels = reader(index, kind, accelerator=self.accelerator)
                 else:
                     pixels = self.src['read'](index, kind)
+                pixels = np.asarray(pixels)
+                if pixels.shape != tuple(row['shape']) or pixels.dtype.kind not in 'fiu':
+                    raise ValueError('Micrograph shape or data type disagrees with the source.')
                 a = np.asarray(pixels, dtype=np.float32)
-                if a.shape != tuple(row['shape']) or not np.isfinite(a).all():
-                    raise ValueError('Micrograph shape or pixel values disagree with the source.')
+                check_pixels(a)
                 return a
             with self._display_slots:
                 raw = self._plane(index, kind)
                 return standardize(filter_plane(raw, row['psize_A'], lowpass))
 
         cache = self.planes if lowpass is None else self.displays
-        return self._cached(cache, (index, kind, lowpass), load)
+        with self.lock:
+            if kind in self._problems and self._problems[kind][index]:
+                raise UnusableImage(REASONS[self._problems[kind][index]])
+        try:
+            return self._cached(cache, (index, kind, lowpass), load)
+        except UnusableImage as exc:
+            self.remember_problem(index, kind, exc.code)
+            raise
 
     def field(self, index, kind, lowpass=0., contrast=1.):
         self._check(kind, lowpass, contrast)
         index = _index(index, len(self.src['images']))
+        self.verify(kind, [index])
         key = 'field', index, kind, lowpass, contrast
 
         def load():
@@ -396,7 +491,9 @@ class Images:
         self._check(kind, lowpass, contrast)
         if not .8 <= scale <= 3.:
             raise ValueError('Crop width must be 0.8 to 3 particle diameters.')
-        return self._thumbnail(self._tile_key(row, kind, lowpass, contrast, scale, center))
+        key = self._tile_key(row, kind, lowpass, contrast, scale, center)
+        self.verify(kind, [int(self.src['fields'][row])])
+        return self._thumbnail(key)
 
     def class_average(self, row, scale, center=None):
         """Read only the assigned class. Never transform or rescore the particle itself."""
@@ -454,6 +551,7 @@ class Images:
 
         result = [b''] * len(items)
         groups = defaultdict(dict)
+        verified = {}
         for i, item in enumerate(items):
             if not isinstance(item, list) or len(item) not in (1, 3):
                 continue
@@ -461,12 +559,21 @@ class Images:
                 key = self._tile_key(item[0], kind, lowpass, contrast, scale, item[1:] or None)
             except ValueError:
                 continue
+            index = int(self.src['fields'][item[0]])
+            if index not in verified:
+                try:
+                    self.verify(kind, [index])
+                except (OSError, ValueError):
+                    verified[index] = False
+                else:
+                    verified[index] = True
+            if not verified[index]:
+                continue
             with self.lock:
                 cached = self.pngs.get(key)
             if cached is not None:
                 result[i] = cached
             else:
-                index = int(self.src['fields'][item[0]])
                 groups[index].setdefault(key, []).append(i)
 
         # Keep at most one display plane per worker, including for fields
@@ -487,7 +594,7 @@ class Images:
                 del plane
         return b''.join(part for png in result for part in (len(png).to_bytes(4, 'little'), png))
 
-    def crops(self, rows, kind, *, diameter=None, centers=None):
+    def crops(self, rows, kind, *, diameter=None, centers=None, problems=None):
         """Return N × 96 × 96 crops in caller order, optionally overriding centers by source row."""
         self._check(kind)
         if diameter is None:
@@ -503,12 +610,21 @@ class Images:
                       if centers is not None and row in centers else self.src['xy'][row])
             groups[int(self.src['fields'][row])].append((i, center))
         out = np.empty((sum(map(len, groups.values())), 96, 96), dtype=np.float32)
+        self.verify(kind, groups.keys())
         check_stop = getattr(self._reads.scope, 'check_stop', None)
         for index, entries in groups.items():
             # Stop between fields, before joining a load shared with the UI.
             if check_stop is not None:
                 check_stop()
-            a = self._plane(index, kind)
+            try:
+                a = self._plane(index, kind)
+            except UnusableImage as exc:
+                if problems is None:
+                    raise
+                unavailable = [i for i, _ in entries]
+                problems[unavailable] = exc.code
+                out[unavailable] = 0.
+                continue
             width = 1.5 * diameter / self.src['images'][index]['psize_A']
             if self.accelerator is not None and getattr(self._reads.scope, 'preparing', False):
                 crops = self.accelerator.crops(a, entries, width)

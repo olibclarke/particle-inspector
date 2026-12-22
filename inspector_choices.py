@@ -2,7 +2,7 @@
 import re
 
 import cs_bridge as cs
-from inspector_bridge import endpoint
+from inspector_bridge import endpoint, revision_token
 
 
 _SOURCES = {
@@ -70,7 +70,7 @@ def settings(value, *, read_only=False):
     return options
 
 
-def check(auth, options):
+def check(auth, options, *, include_revisions=False):
     """Inspect compatible output groups without reading particle tables or images."""
     project_id = options['project']
     server = auth.url if isinstance(auth, cs.Login) else None
@@ -90,10 +90,10 @@ def check(auth, options):
         if uid not in catalog:
             try:
                 controller = project.find_job(uid)
-                catalog[uid] = controller.status, controller.outputs
+                catalog[uid] = controller, controller.status, controller.outputs
             except Exception:
                 raise ValueError(f'Could not open {uid} in {project_id}. Check the job ID and your access.') from None
-        status, specs = catalog[uid]
+        controller, status, specs = catalog[uid]
         if status != 'completed':
             raise ValueError(f'{uid} has not completed. Choose a completed job for {label.lower()}.')
         # Match cs_bridge.source, including inherited slots and result-only metadata.
@@ -102,7 +102,10 @@ def check(auth, options):
             if spec.type != kind or spec.num_items == 0 or (chosen and group != chosen):
                 continue
             if required <= {s.name for s in (*spec.slots, *spec.results)}:
-                choices.append(dict(endpoint=f'{uid}:{group}', count=spec.num_items))
+                choice = dict(endpoint=f'{uid}:{group}', count=spec.num_items)
+                if include_revisions:
+                    choice['revision'] = revision_token(controller, group)
+                choices.append(choice)
         if not choices:
             if chosen:
                 raise ValueError(f'{job} is unavailable for {label.lower()}. Enter {uid} alone to check all outputs.')

@@ -15,7 +15,8 @@ from PIL import Image
 import cs_bridge as cs
 import inspector_log
 import particle_inspector as pc
-from inspector_bridge import open_connected, endpoint, field_groups
+from inspector_bridge import open_connected, endpoint, field_groups, revision_token
+from inspector_pixels import UnusableImage
 
 
 def slot_names(slots):
@@ -194,6 +195,180 @@ class InspectorBridgeTests(unittest.TestCase):
         np.testing.assert_array_equal(source["read"](0,"denoised"), den[0])
         with self.assertRaises(ValueError):
             source["read"](-1,"raw")
+        self.project.create_external_job.assert_not_called()
+
+    def test_denoised_planes_cannot_be_shared_or_alias_any_aligned_plane(self):
+        path, idx = cs.DENOISED + "/path", cs.DENOISED + "/idx"
+        self.den[path] = np.array([">./den.mrcs", str(self.root / "den.mrcs")], object)
+        # Same file, distinct stack indices, matched by UID.
+        self.assertEqual(self.open(denoised="J3")["sources"], ["raw", "denoised"])
+        self.den[idx][:] = 0
+        with self.assertRaisesRegex(ValueError, "same denoised image.*0 and 1"):
+            self.open(denoised="J3", preview_fields=1)
+        # A different UID's aligned plane is still raw, even outside the review.
+        self.den[path][0] = ">raw.mrcs"
+        self.den[idx][0] = 2
+        with self.assertRaisesRegex(ValueError, "aligned raw image"):
+            self.open(denoised="J3", preview_fields=1)
+        self.den[cs.RAW + "/path"][0] = b"old.mrcs"
+        self.den[path][1] = str(self.root / "old.mrcs")
+        self.den[path][0] = "den.mrcs"
+        with self.assertRaisesRegex(ValueError, "aligned raw image"):
+            self.open(denoised="J3", preview_fields=1)
+        self.project.create_external_job.assert_not_called()
+
+    def test_automatic_denoising_ignores_only_complete_passthrough(self):
+        self.jobs["J1"] = Job("J1", "exposures", self.den)
+        path, idx = cs.DENOISED + "/path", cs.DENOISED + "/idx"
+        self.den[path] = np.array([">raw.mrcs", str(self.root / "raw.mrcs")], object)
+        self.den[idx][:] = self.den[cs.RAW + "/idx"]
+        self.assertEqual(self.open()["sources"], ["raw"])
+        with self.assertRaisesRegex(ValueError, "aligned raw image"):
+            self.open(denoised="J1")
+        self.den[idx][:] = self.den[idx][::-1]
+        with self.assertRaisesRegex(ValueError, "aligned raw image"):
+            self.open()
+        self.den[path][0] = "den.mrcs"
+        with self.assertRaisesRegex(ValueError, "aligned raw image"):
+            self.open(preview_fields=1)
+        self.project.create_external_job.assert_not_called()
+
+    def test_invalid_mapping_after_open_refuses_publish_before_job_creation(self):
+        source = self.open(denoised="J3", preview_fields=1)
+        self.den[cs.DENOISED + "/idx"][0] = 0
+        with self.assertRaisesRegex(ValueError, "same denoised image"):
+            source["publish"]("W1", {"selected": [0]})
+        self.project.create_external_job.assert_not_called()
+
+    def test_malformed_mrc_is_a_structural_failure(self):
+        path = self.root / "raw.mrcs"
+        self.write_stacks()
+        source = self.open()
+        with path.open("r+b") as stream:
+            stream.truncate(path.stat().st_size - 8)
+        with self.assertRaisesRegex(ValueError, "MRC.*raw.mrcs.*truncated") as caught:
+            source["read"](0, "raw")
+        self.assertNotIsInstance(caught.exception, UnusableImage)
+        path.unlink()
+        with mrcfile.new(path, data=np.ones((2,400,500), dtype=np.complex64)):
+            pass
+        with self.assertRaisesRegex(ValueError, "MRC.*raw.mrcs.*real-valued") as caught:
+            source["read"](0, "raw")
+        self.assertNotIsInstance(caught.exception, UnusableImage)
+
+    def test_masked_planes_are_classified_before_resampling_and_after_binning(self):
+        path = self.root / "test.mrc"
+        info = dict(file=path.name, idx=0, native_shape=[65, 65], native_psize_A=1.)
+        with mrcfile.new(path, data=np.full((65, 65), .1, np.float32)):
+            pass
+        for kind in ("constant", "near_constant", "nonfinite"):
+            with mrcfile.mmap(path, mode="r+") as image:
+                if kind == "near_constant":
+                    image.data[0, 0] = np.nextafter(np.float32(.1), np.float32(1.))
+                if kind == "nonfinite":
+                    # Outside the complete bins. The original input is still invalid.
+                    image.data[-1, -1] = np.nan
+            for denoised in (False, True):
+                with self.subTest(kind=kind, denoised=denoised), \
+                        self.assertRaisesRegex(UnusableImage, "test.mrc") as caught:
+                    cs.load_plane(self.project, info, info, 2, None, denoised)
+                self.assertEqual(caught.exception.reason, kind)
+        with mrcfile.mmap(path, mode="r+") as image:
+            image.data[:] = np.indices((65, 65))[0] % 2
+        with self.assertRaises(UnusableImage) as caught:
+            cs.load_plane(self.project, info, info, 2, None)
+        self.assertEqual(caught.exception.reason, "constant")
+        # Genuine, faint variation is valid even after binning.
+        with mrcfile.mmap(path, mode="r+") as image:
+            image.data[:] = np.arange(65)*1e-16
+        self.assertGreater(np.ptp(cs.load_plane(self.project, info, info, 2, None)), 0)
+
+    def test_corrupt_class_download_can_be_retried(self):
+        stack = np.arange(2*32*32, dtype=np.float32).reshape(2,32,32)
+
+        def download(_, target):
+            if self.project.download_file.call_count == 1:
+                target.write_bytes(b"partial")
+            else:
+                with mrcfile.new(target, data=stack):
+                    pass
+
+        self.project.download_file = Mock(side_effect=download)
+        read = cs.ClassStack(self.project, None)
+        info = dict(file="classes.mrcs", idx=1, native_shape=[32, 32])
+        with self.assertRaisesRegex(ValueError, "truncated"):
+            read(info)
+        np.testing.assert_array_equal(read(info), stack[1])
+        self.assertEqual(self.project.download_file.call_count, 2)
+
+    def test_invalid_geometry_precedes_mask_classification(self):
+        path = self.root / "blank.mrc"
+        info = dict(file=path.name, idx=0, native_shape=[65, 65], native_psize_A=1.)
+        with mrcfile.new(path, data=np.zeros((65, 65), np.float32)):
+            pass
+        for changes in (dict(idx=2), dict(idx=-1), dict(native_shape=[64, 65]), dict(native_psize_A=2.)):
+            with self.subTest(changes=changes), self.assertRaises(ValueError) as caught:
+                cs.load_plane(self.project, dict(info, **changes), info, 2, None, denoised=True)
+            self.assertNotIsInstance(caught.exception, UnusableImage)
+        for key, value in [("shape", [[400.5, 500]]*2), ("idx", [.5, 0.]), ("psize_A", [np.nan, 2.5])]:
+            with self.subTest(column=key), patch.dict(self.den, {cs.DENOISED + "/" + key: np.array(value)}):
+                with self.assertRaises(ValueError):
+                    self.open(denoised="J3")
+
+    def test_plane_keys_normalize_project_paths_and_preserve_source_indices(self):
+        self.jobs["J1"] = Job("J1", "exposures", self.raw.take([2, 0, 1]))
+        self.picks["location/micrograph_path"] = np.array([
+            ">raw.mrcs", str(self.root / "raw.mrcs"), "raw.mrcs", ">./raw.mrcs"], object)
+        self.den[cs.RAW + "/path"] = np.array([">./raw.mrcs", str(self.root / "raw.mrcs")])
+        source = self.open(denoised="J3")
+        self.assertEqual([row["source_index"] for row in source["images"]], [1, 2])
+        self.assertEqual([row["denoised_source_index"] for row in source["images"]], [1, 0])
+
+    def test_revision_checks_pin_runs_without_loading_image_or_particle_tables(self):
+        self.jobs["J1"].doc = dict(completed_count=1, completed_at="before")
+        self.jobs["J3"].model = Obj(completed_count=1)
+        self.jobs["J4"].model = Obj(completed_count=1)
+        before = self.open(denoised="J3", metrics="J4")
+        self.assertEqual(before["output_revisions"]["micrographs"], revision_token(self.jobs["J1"], "exposures"))
+        with patch.object(self.jobs["J1"], "load_output", side_effect=AssertionError("exposure table")), \
+                patch.object(self.jobs["J2"], "load_output", side_effect=AssertionError("particle table")):
+            before["verify_revision"]()
+        self.jobs["J4"].model.completed_count += 1
+        self.assertNotEqual(before["output_revisions"]["metrics"], revision_token(self.jobs["J4"], "scores"))
+        with self.assertRaisesRegex(ValueError, "J4:scores changed"):
+            before["verify_revision"]()
+        with self.assertRaisesRegex(ValueError, "J4:scores changed"):
+            before["preview"]({"selected": np.array([0])})
+        same = self.open(denoised="J3", metrics="J4")
+        self.assertEqual(same["source_revision"], before["source_revision"])
+        self.jobs["J1"].doc["completed_at"] = "after"
+        with self.assertRaisesRegex(ValueError, "J1:exposures changed"):
+            same["verify_revision"]()
+        raw = self.open(denoised="J3", metrics="J4")
+        self.assertEqual(raw["identity"], same["identity"])
+        self.assertNotEqual(raw["source_revision"], same["source_revision"])
+        self.jobs["J3"].model.completed_count += 1
+        renewed = self.open(denoised="J3", metrics="J4")
+        self.assertNotEqual(renewed["source_revision"], raw["source_revision"])
+        self.jobs["J2"].status = "running"
+        with self.assertRaisesRegex(ValueError, "J2:picks changed"):
+            renewed["verify_revision"]()
+        self.project.create_external_job.assert_not_called()
+
+    def test_rerun_during_export_validation_blocks_job_creation(self):
+        job = self.jobs["J1"]
+        job.model = Obj(completed_count=1)
+        source = self.open()
+        load = job.load_output
+
+        def rerun(name, slots=None):
+            if slots is None:
+                job.model.completed_count += 1
+            return load(name, slots)
+
+        with patch.object(job, "load_output", side_effect=rerun):
+            with self.assertRaisesRegex(ValueError, "J1:exposures changed"):
+                source["publish"]("W1", {"selected": [1]})
         self.project.create_external_job.assert_not_called()
 
     def test_directory_is_fetched_once_per_snapshot_and_rechecked_for_publication(self):

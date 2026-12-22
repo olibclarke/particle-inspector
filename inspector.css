@@ -153,6 +153,8 @@ progress::-moz-progress-bar{background:var(--accent)}
 .tile{position:absolute;background:var(--surface);padding:0;border:1px solid var(--line);overflow:hidden;border-radius:5px;display:flex;flex-direction:column;align-items:stretch;text-align:left}
 .tile .photo,#magnify,.film button,.examplethumb{background:repeating-conic-gradient(var(--surface) 0 25%,var(--panel) 0 50%) 0/14px 14px;overflow:hidden}
 .tile .photo{flex:1;position:relative}
+.missingCrop{display:grid;place-items:center;height:100%;margin:0;font-size:11px;color:var(--amber)}
+#magnify .missingCrop{cursor:default}
 .photo img,.photo canvas,#magnify img,#magnify canvas,.film img,.film canvas,.examplethumb img,.examplethumb canvas{display:block;width:100%;height:100%;object-fit:contain}
 #magnify,.film button{position:relative}
 .tonePreview{position:absolute;inset:0;pointer-events:none}
@@ -230,6 +232,10 @@ h2{margin:0;font-size:14px;font-weight:610;letter-spacing:-.2px}
 .prepStage progress{flex:0 0 100%;min-width:0;height:6px}
 #precompute.complete{display:flex;flex-wrap:wrap;justify-content:space-between}
 #prepAction{grid-column:2;grid-row:1 / span 2;justify-self:end;font-size:11px;padding:2px 7px;min-height:23px}
+#prepFailure:not(:empty){font-size:12px;color:var(--red);overflow-wrap:anywhere;margin:6px 0}
+#imageWarnings details{font-size:12px;color:var(--muted);margin:5px 0}
+#imageWarnings summary{cursor:pointer;color:var(--amber)}
+#imageWarnings p{margin:3px 0 0 14px}
 .examples{padding-block:4px;gap:8px}
 .examples>b{color:var(--muted);font-weight:500;font-size:12px}
 .examples>button{min-width:130px;font-size:12px;text-align:left;min-height:32px}

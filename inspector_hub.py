@@ -83,22 +83,33 @@ class Chooser:
         options = choices.settings(body.get('settings'), read_only=self.read_only)
         # Check again on open. No browser-provided counts, credentials or file paths
         # are used when a job is loaded, even after a successful metadata check.
-        outputs = choices.check(self.auth, options)
+        outputs = choices.check(self.auth, options, include_revisions=True)
         if op == 'check-source':
             return dict(outputs=outputs)
         for field, items in outputs.items():
             if len(items) != 1:
                 raise ValueError('Check sources and select one compatible output for each job.')
             options[field] = items[0]['endpoint']
+        current = {field: items[0]['revision'] for field, items in outputs.items()}
+        if 'revisions' in body and body['revisions'] != current:
+            raise ValueError('A job output changed after Check sources. Check sources again before opening.')
+
+        def check_loaded(app):
+            loaded = app.src.get('output_revisions')
+            if loaded is not None and any(loaded.get(k) != v for k, v in current.items()):
+                raise ValueError('The job outputs changed. Check sources again and use a fresh review name.')
+
         if not self.opening.acquire(False):
             raise ValueError('Another review is opening. Wait for it to finish and try again.')
         try:
             with self.lock:
                 for key, review in self.reviews.items():
                     if options == review.settings:
+                        check_loaded(review.app)
                         return review.info(key)
             # Large metadata reads must not lock other galleries or the project list.
             app = self.load(options)
+            check_loaded(app)
             with self.lock:
                 if self.stopped:
                     raise ValueError('Inspector is closing.')

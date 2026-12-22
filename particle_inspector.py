@@ -7,8 +7,10 @@ from copy import copy
 import fcntl
 import hashlib
 import heapq
+from html import escape
 import io
 import json
+import math
 import os
 from pathlib import Path
 import re
@@ -41,6 +43,8 @@ def review_root(identity, data=None):
 
 def imports():
     global np, cs, wire, Images, checked_center, load_preview, Features, ncc, cKDTree
+    global UnusableImage
+    from inspector_pixels import UnusableImage
     import numpy as np
     import cs_bridge as cs
     import inspector_wire as wire
@@ -299,6 +303,10 @@ def html(boot):
 _PREVIEW_LIMIT = 120
 
 
+class UnavailableExample(ValueError):
+    """An invalid search request need not interrupt background preparation."""
+
+
 def _add_matches(heap, rows, scores, marked):
     """Maintain a bounded heap of (score, -source row). Return whether it changed."""
     if isinstance(rows, slice):
@@ -311,7 +319,7 @@ def _add_matches(heap, rows, scores, marked):
     changed = False
     for j in candidates:
         i = int(rows[j])
-        if i in marked:
+        if i in marked or not math.isfinite(scores[j]):
             continue
         hit = (float(scores[j]), -i)
         if len(heap) < _PREVIEW_LIMIT:
@@ -482,6 +490,7 @@ class App:
 
     def metadata(self, offline=False, *, defer=False):
         s = self.src
+        unavailable = {kind: info for kind in s['sources'] if (info := self.images.unavailable(kind))}
         # Large reviews load their row data from /bootstrap in one request.
         defer = defer and not offline
         name = s['name'] + (' · ' + self.review_name if self.review_name else '')
@@ -491,7 +500,7 @@ class App:
                     count=len(s['uids']), deferred=defer,
                     uids=None if defer else s['uids'], fields=None if defer else s['fields'].tolist(),
                     xy=None if defer else np.round(s['xy'], 5).tolist(),
-                    sources=s['sources'], connected=bool(s['publish']) and not offline,
+                    sources=s['sources'], unavailable=unavailable, connected=bool(s['publish']) and not offline,
                     livePreview=bool(s.get('endpoints')) and not s['publish'] and not offline,
                     limitedFields=s.get('limited_fields'),
                     endpoints=s.get('endpoints', {}), keys=list(self.metrics), radial=list(ncc.METRICS),
@@ -554,6 +563,16 @@ class App:
         bank = self.bank(body)
         edits = bank.edits(kind, d, centers) if centers else {}
 
+        def check_examples():
+            missing = bank.images.missing(kind, ids)
+            if missing is not None and missing.any():
+                row = int(ids[missing][0])
+                field = int(self.src['fields'][row])
+                source = 'original' if kind == 'raw' else 'denoised'
+                raise UnavailableExample(
+                    f'Particle #{row+1} on M{field+1} has no usable {source} image. '
+                    'Remove it from the examples or change the similarity source.')
+
         def report(phase, completed, total):
             # A polling thread can read the previous snapshot at any time.
             self.progress = dict(run=run, phase=phase, done=int(completed), total=int(total),
@@ -562,8 +581,12 @@ class App:
         def record(rows, block):
             nonlocal matches, done
             done += len(block)
-            if run and done < n and _add_matches(heap, rows, block, marked):
-                matches = tuple(heap)
+            if run and done < n:
+                missing = bank.images.missing(kind, rows)
+                if missing is not None and missing.any():
+                    block = np.where(missing, np.nan, block)
+                if _add_matches(heap, rows, block, marked):
+                    matches = tuple(heap)
             report('scoring', done, n)
 
         def score_ready(rows, vectors):
@@ -575,13 +598,18 @@ class App:
                 # Only cold searches need the exemplars ahead of their
                 # fields. On a cache hit we never reopen any micrographs.
                 refs = []
+                check_examples()
                 for start in range(0, len(ids), 4):
                     report('examples', start, len(ids))
                     chunk = ids[start:start+4]
                     missing = [i for i in chunk if i not in edits]
                     fresh = {}
                     if missing:
-                        crops = bank.images.crops(missing, kind, diameter=d)
+                        try:
+                            crops = bank.images.crops(missing, kind, diameter=d)
+                        except UnusableImage:
+                            check_examples()
+                            raise
                         fresh = dict(zip(missing, ncc.describe(crops)[0]))
                     refs.append([edits[i][0] if i in edits else fresh[i] for i in chunk])
                 scorer = ncc.Scorer(np.concatenate(refs), count)
@@ -598,6 +626,7 @@ class App:
                                          on_batch=score_ready if run and positive else None)
         scores = None
         if positive:
+            check_examples()
             accelerator = self.images.accelerator
             rank = accelerator.ranker(n) if accelerator is not None else ncc.rank
             # Use the same contiguous, source-order blocks for final scores on
@@ -607,12 +636,17 @@ class App:
                 scores = rank(desc, positive, negative)
             else:
                 scores = rank(desc, positive, negative, on_batch=record)
+            missing = bank.images.missing(kind, slice(None))
+            if missing is not None:
+                scores[missing] = np.nan
         report('returning', n, n)
-        if binary:
-            return dict(scores=scores, metrics=metrics if body.get('includeMetrics', True) else None)
-        return dict(scores=None if scores is None else scores.tolist(),
-                    metrics={k: column(v) for k, v in metrics.items()}
-                    if body.get('includeMetrics', True) else None)
+        result = dict(scores=scores if binary or scores is None else column(scores), metrics=None)
+        if body.get('includeMetrics', True):
+            result['metrics'] = metrics if binary else {k: column(v) for k, v in metrics.items()}
+        unavailable = bank.images.unavailable(kind)
+        if unavailable:
+            result['unavailable'] = unavailable
+        return result
 
     def plot_measurements(self, body, *, binary=False):
         """Read only committed rows. A plot must never take over preparation."""
@@ -687,6 +721,9 @@ class App:
                 result = self.analyze(body, binary=binary)
                 success = True
                 return result
+            except UnavailableExample:
+                success = None
+                raise
             finally:
                 if self.preparation:
                     self.preparation.end_search(body.get('kind'), body.get('diameter'), success, features=bank)
@@ -874,6 +911,15 @@ class Handler(BaseHTTPRequestHandler):
                 return self.send(wire.encode(result), wire.MIME)
             return self.send(result)
         if u.path == '/':
+            # Direct URLs and Resume links bypass the chooser's output check.
+            if app.src.get('verify_revision'):
+                try:
+                    app.src['verify_revision']()
+                except ValueError as exc:
+                    page = f'<title>Particle Inspector</title><p>{escape(str(exc))}</p>'
+                    if chooser:
+                        page += f'<p><a href="{chooser}">Return to the chooser</a></p>'
+                    return self.send(page.encode('utf8'), 'text/html; charset=utf-8', status=409)
             with app.lock:
                 boot = app.metadata(defer=len(app.src['uids']) >= 1024)
             if chooser:
@@ -967,10 +1013,22 @@ def checked_app(src, args, review_name):
     app = App(src, review_root(src['identity'], args.data), review_name, workers=args.workers,
               score_on=args.score_on, stats_on=args.stats_on)
     app.images.accelerator = getattr(args, 'accelerator', None)
-    if not args.offline and (src.get('endpoints') or args.star):
+    if not args.offline and (src.get('endpoints') or args.star or getattr(args, 'preview', None)):
         print(f"Checking first crop on {', '.join(src['sources'])} micrographs…", flush=True)
-        for kind in src['sources']:
-            app.images.tile(0, kind)
+        # A masked first field is not evidence that the remaining fields
+        # or the other source are bad. Keep row IDs and launch options intact.
+        for row in app.features.first_rows():
+            usable = False
+            for kind in src['sources']:
+                try:
+                    app.images.tile(int(row), kind)
+                except UnusableImage:
+                    continue
+                usable = True
+            if usable:
+                break
+        else:
+            raise ValueError('No usable micrographs for the loaded particles. Check the input images.')
     return app
 
 

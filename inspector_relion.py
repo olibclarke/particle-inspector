@@ -176,6 +176,9 @@ def open_relion(star_path, *, diameter, project_dir=None, micrograph_pixel_size=
         if mic.path not in lookup:
             lookup[mic.path] = len(planes)
             planes.append(mic)
+        else:
+            index = lookup[mic.path]
+            planes[index] = planes[index].with_alias(mic)
         aliases.append(lookup[mic.path])
     fields = np.asarray(aliases, dtype=np.intp)[fields]
     pixels = _sampling(columns, fields, planes, micrograph_pixel_size)
@@ -234,7 +237,21 @@ def open_relion(star_path, *, diameter, project_dir=None, micrograph_pixel_size=
             raise ValueError('RELION input uses original micrographs.')
         return planes[index].read(factors[index])
 
+    def verify_images(indices=None, *, kind='raw'):
+        if kind != 'raw':
+            raise ValueError('RELION input uses original micrographs.')
+        for i in range(len(planes)) if indices is None else indices:
+            planes[i].verify()
+
+    def verify_selection(keep):
+        # Include only exported fields. A missing image on another field
+        # should not prevent saving a valid subset from this review.
+        selected = np.frombuffer(keep, dtype=np.bool_)
+        verify_images(None if selected.all() else np.unique(fields[selected]))
+
+    table.verify_selection = verify_selection
     return dict(name=path.name + (' · origins applied' if apply_origins else ''),
                 identity=digest.hexdigest(), images=images, diameter=diameter, sources=['raw'],
                 fields=fields, xy=xy, uids=[f'star:{i+1}' for i in range(len(table))],
-                metrics=metrics, read=read, publish=None, star=table, star_name=path.stem)
+                metrics=metrics, read=read, verify_images=verify_images, publish=None,
+                star=table, star_name=path.stem)

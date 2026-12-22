@@ -61,7 +61,7 @@ async function switchPositions(){
   const result=await api('positions',{alignment:mode,kind:$('source').value,diameter:diameter()});
   alignment=mode;data.xy=result.xy;Object.assign(meta,result.columns);
   radialKey='';metricData={};dropScore();
-  prepKey='';watchPreparation();
+  prepKey='';analysisSettingsChanged();watchPreparation();
   films();tiles.clear();$('tiles').replaceChildren();
  }finally{
   $('positions').value=alignment;switching=false;refreshStats();
@@ -424,6 +424,56 @@ function refreshStats(){
  $('summary').textContent=terms.join('   ·   ');
 }
 let prepKey='',prepStatsKey='',statsReady=false,prepTimer,prepVersion=0;
+// A bad source plane affects every pick on it. Keep the two source summaries
+// independent even when the user swaps the pass order or pauses preparation.
+const unavailable=new Map(),warningRows=new Map();
+const imageProblems={constant:'constant pixels',near_constant:'nearly constant pixels',nonfinite:'NaN or infinity'};
+function rememberUnavailable(kind,info){
+ if(info?.fields>0&&info.fields>=(unavailable.get(kind)?.fields??0))unavailable.set(kind,info);
+}
+function updateImageWarnings(){
+ const search=$('source').value,stats=$('statsSource').value;
+ for(const [kind,info] of unavailable){
+  let row=warningRows.get(kind);
+  if(!row){
+   row=create('details');row.dataset.source=kind;
+   row.append(create('summary'),create('p'),create('p'));
+   $('imageWarnings').append(row);warningRows.set(kind,row);
+  }
+  const uses=[];
+  if(search===kind)uses.push('similarity scores');
+  if(stats===kind)uses.push('image measurements');
+  row.hidden=!uses.length&&kind!==view();
+  if(row.hidden)continue;
+  const count=(n,word)=>num(n)+' '+word+(n===1?'':'s');
+  const all=info.particles===n;
+  const other=all&&data.sources.find(k=>k!==kind&&unavailable.get(k)?.particles!==n);
+  const affected=all?'No usable images · '+count(info.particles,'pick')+' on '+count(info.fields,'field'):
+    count(info.fields,'image')+' unavailable · '+count(info.particles,'pick');
+  const summary=visibleType(kind)+' · '+affected+(other?' · Try '+visibleType(other):'');
+  const reasons=Object.entries(info.reasons).filter(([,total])=>total>0).map(([reason,total])=>{
+   const fields=info.examples.filter(x=>x.reason===reason).map(x=>'M'+(x.field+1));
+   return num(total)+' with '+imageProblems[reason]+(fields.length?' ('+fields.join(', ')+(fields.length<total?', …':'')+')':'');
+  });
+  const message=uses.length?'No '+uses.join(' or ')+' for these picks. Decisions are kept.':
+     'The other image source is used for both calculations.';
+  [summary,reasons.join(' · '),message].forEach((text,i)=>{
+   if(row.children[i].textContent!==text)row.children[i].textContent=text;
+  });
+ }
+ if(fieldState?.failed)showFieldProblem(fieldState);
+}
+function showFieldProblem(st){
+ const reason=unavailable.get(st.kind)?.examples.find(x=>x.field===st.f)?.reason;
+ $('fieldhint').hidden=false;$('fieldhint').textContent='Field unavailable'+(reason?' · '+imageProblems[reason]:'');
+}
+function analysisSettingsChanged(){
+ if(prepKey!==bankKey()||prepStatsKey!==statsKey()){
+  $('precompute').hidden=true;
+  $('prepFailure').textContent='';
+ }
+ updateImageWarnings();
+}
 async function changeWorkers(){
  const select=$('workers'),workers=+select.value;
  select.disabled=true;
@@ -469,6 +519,11 @@ async function watchPreparation(){
  if(matches){
   const {statistics,kind,diameter}=status,{state}=next;
   const shared=statistics.kind===kind;
+  rememberUnavailable(kind,status.unavailable);
+  if(!shared)rememberUnavailable(statistics.kind,statistics.unavailable);
+  updateImageWarnings();
+  const failure=state==='error'&&next.error?visibleType(next.kind)+' · '+next.error:'';
+  if($('prepFailure').textContent!==failure)$('prepFailure').textContent=failure;
   prepKey=bankKey();prepStatsKey=statsKey();statsReady=statistics.state==='ready';
   plots.advance(statistics.done);
   showPreparation('prep',shared?'Descriptors and statistics':'Descriptors',status,diameter);
@@ -483,7 +538,8 @@ async function watchPreparation(){
     await writing;
     await api('preparation',{paused:state!=='error'&&!status.paused});
     await watchPreparation();
-   }finally{action.disabled=false}
+   }catch(e){error(e)}
+   finally{action.disabled=false}
   };
  }
  // Idle tabs only need to detect changes made by another review window.
@@ -589,6 +645,8 @@ async function analyze(doRank){
    while(live&&plotPressed)await plotPressed.done;
   }
   if(key!==(doRank?bankKey():statsKey()))throw new Error('Analysis settings changed. Please retry.');
+  rememberUnavailable(s.kind,out.unavailable);
+  updateImageWarnings();
   if(!doRank&&!out.metrics)throw new Error('The requested image measurements were unavailable.');
   if(out.metrics&&key===statsKey()&&positions===centerKey){
    plots.discardMeasurements();metricData=out.metrics;radialKey=key;
@@ -801,7 +859,14 @@ function thumbnail(box,i,scale){
  const surface=displayPreview.prepare(box,key);
  box.replaceChildren(marker);
  if(surface)box.append(surface);
- function failed(){displayPreview.prepare(box,null);box.textContent='Unavailable';queueTileProgress()}
+ function failed(){
+  displayPreview.prepare(box,null);
+  const small=box.matches('.film button,.examplethumb');
+  const notice=create('span',small?'!':'Unavailable','missingCrop');
+  notice.title='Particle '+(i+1)+' · Image unavailable';
+  box.replaceChildren(notice);
+  queueTileProgress();
+ }
  function show(blob){
   if(marker.parentNode!==box)return;
   if(thumbnails&&!blob){failed();return}
@@ -1149,8 +1214,12 @@ function inspect(){
   $('centerhint').textContent=moved?'Moved '+shift.toFixed(1)+' Å':'Click crop or drag a pick to recenter';
  }
  const keys=new Set([live?.scores?scoreKey:sortKey,scoreKey,'Nearest neighbor (Å)','Reference species','defocus_A','Picks on field']);
- for(const key of keys)if(key!==orderKey&&(!relion||key!==classKey)&&val(key,i)!=null&&info.childElementCount<5)
-  info.append(pair(key==='defocus_A'?'Defocus (Å)':key,fmt(key,val(key,i))));
+ for(const key of keys){
+  const v=val(key,i);
+  if(key!==orderKey&&(!relion||key!==classKey)&&info.childElementCount<5&&
+     (v!=null||v===null&&(key===scoreKey||data.radial.includes(key))))
+   info.append(pair(key==='defocus_A'?'Defocus (Å)':key,fmt(key,v)));
+ }
  // Set the viewport when selection changes, independently of image loading.
  // Switching sources, adjusting contrast and editing marks keep the same pan.
  const recenter=fieldState?.f!==f||(zoom>1&&fieldState.i!==i);
@@ -1171,7 +1240,7 @@ function inspect(){
  }).catch(()=>{
   if(fieldState!==st)return;
   displayPreview.prepare(canvas,null);ctx.clearRect(0,0,canvas.width,canvas.height);
-  $('fieldhint').hidden=false;$('fieldhint').textContent='Field unavailable';
+  st.failed=true;showFieldProblem(st);
  });
 }
 function movePick(i,xy){
@@ -1345,6 +1414,7 @@ function newClass(){
 function switchView(kind,temporary=false){
  imageAdjustments.set(view(),{contrast:$('contrast').value,lp:$('lp').value});
  source=kind;flip=temporary;
+ updateImageWarnings();
  const next=imageAdjustments.get(view());
  $('contrast').value=next?.contrast??$('contrast').defaultValue;
  setLowpass(+(next?.lp??0));
@@ -1402,7 +1472,7 @@ async function csv(includeMeasurements){
  await writing;
  // Fetch the selected measurement bank independently of the last search.
  if(includeMeasurements&&data.radial.length)await getMetric(data.radial[0]);
- const q=x=>'"'+String(x??'').replaceAll('"','""')+'"';
+ const q=x=>'"'+String(typeof x==='number'&&!Number.isFinite(x)?'':x??'').replaceAll('"','""')+'"';
  const order=new Set([sortKey,...Object.keys(meta)]);order.delete(orderKey);
  if(data.partialClasses)order.delete(classKey);
  if(!scoresCurrent())order.delete(scoreKey);
@@ -1560,7 +1630,7 @@ function exportDialog(){
   if(!file?.doc||file.version!==1||!Array.isArray(file.particle_ids)||file.particle_ids.length!==n||
      file.particle_ids.some((id,i)=>id!==data.uids[i]))throw new Error('Choose a Session JSON for these particles in source order.');
   if(!confirm('Replace the current review with the decisions and examples in this file?'))return;
-  restore(file.doc);radialKey='';undo=[];redo=[];plots.reset();setShownClasses(relion?.all);dropScore();clearFilter();tab='all';classOptions();films();invalidate();queueSave();closeDialog();await rebuild();
+  restore(file.doc);analysisSettingsChanged();radialKey='';undo=[];redo=[];plots.reset();setShownClasses(relion?.all);dropScore();clearFilter();tab='all';classOptions();films();invalidate();queueSave();closeDialog();await rebuild();
  };
  $('body').append(input);
  const measure=create('input');measure.type='checkbox';measure.checked=radialKey===statsKey()||
@@ -1569,7 +1639,7 @@ function exportDialog(){
  if(data.radial.length){
   const line=create('label');line.className='exportMetrics';
   line.append(measure,'Include image measurements in CSV');
-  $('body').append(line,create('p','Uses '+visibleType(doc.statsKind)+' at '+doc.diameter+' Å. Missing measurements will be computed on export. This may take time on large datasets.'));
+  $('body').append(line,create('p','Uses '+visibleType(doc.statsKind)+' at '+doc.diameter+' Å. Computing new measurements may take time on large datasets. Scores and measurements from unavailable images stay blank.'));
  }
  action('Load session',()=>input.click());
  const saveCsv=action('Decisions CSV',async()=>{
@@ -1743,6 +1813,8 @@ async function start(){
    restore(JSON.parse(saved));
   }catch{say('Could not restore this review. You can load a session JSON from Export.')}
  }else restore(data.doc);
+ for(const kind of data.sources)rememberUnavailable(kind,data.unavailable?.[kind]);
+ updateImageWarnings();
  savedCenters=centerKey;
  $('classOption').hidden=offline||!data.class2D;
  $('showClass2d').onchange=inspect;
@@ -1752,6 +1824,7 @@ async function start(){
  }
  for(const id of ['source','statsSource','diameter','feedback'])$(id).onchange=async()=>{
   if(!validD(+d.value)){d.value=data.diameter;say('Choose a diameter from '+d.min+' to '+d.max+' Å.')}
+  analysisSettingsChanged();
   queueSave();refreshStats();drawField();
   if((id==='statsSource'||id==='diameter')&&usesRadial())await rebuild(true);
  };
